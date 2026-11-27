@@ -26,7 +26,7 @@
 
 ## Features
 
-Tested on a retail, docked Switch 2 with disposable files.
+Tested on a retail Switch 2, docked and handheld, with disposable files.
 
 | Area | What you get |
 |---|---|
@@ -39,6 +39,7 @@ Tested on a retail, docked Switch 2 with disposable files.
 | File management | Create folders and delete files or folders on either side. |
 | No accidents | Copy, Move and Delete each need a **2-second hold** on a confirmation card, with a ring that fills as you hold. The console's own SD folders (`Nintendo`, `kaihen`, `hbmenu.nro` and a few others) can't be written to or deleted. |
 | Progress | Separate writing and checking bars, overall progress, speed and time left. **B** stops once the current block is done. |
+| Touch | In handheld mode, tap a row to select it, tap it again to open it, and tap outside a card to close it. |
 | Speed | Large files are read from one device while they're written to the other. The copy phase runs at **about 18–19 MB/s** in both directions on the test drive, not counting the check. |
 | Skip a check | In a hurry? Hold **Y** for two seconds during a Copy to skip the read-back for the current file only. The size check still runs, and Move never skips. |
 
@@ -69,7 +70,6 @@ Tested on a retail, docked Switch 2 with disposable files.
   find a `.ucpart` file at the destination. It's an unfinished copy and safe to delete.
 - A read-back proves the data reached the drive. It can't promise the data survives a sudden power cut.
 - **Not tested yet**:
-  - handheld mode and the touch screen;
   - USB hubs and multi-slot card readers;
   - most drive brands (the speed figures come from one 1 TB exFAT drive).
 
@@ -102,9 +102,6 @@ You need a Switch 2 running kaiHEN with hbmenu.
 | B during a job | Stop |
 | Hold Y during a Copy | Skip the read-back for this file |
 | + | Flush, unmount and exit |
-
-In handheld mode the touch screen maps onto the same buttons: tap a row to select it, tap it again to open it, and
-tap outside a card to close it.
 
 ## Build
 
