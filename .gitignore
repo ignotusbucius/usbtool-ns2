@@ -1,0 +1,13 @@
+/build*/
+/usbfs2rw/build*/
+/usbfs2rw/test/images/
+/ui-preview/
+/dist/
+*.nro
+*.nacp
+*.elf
+*.o
+*.a
+*.map
+*.log
+__pycache__/
