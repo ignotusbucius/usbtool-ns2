@@ -26,7 +26,7 @@
 
 ## Features
 
-Tested on a retail, docked Switch 2. What was measured and how is in [TESTING.md](TESTING.md).
+Tested on a retail, docked Switch 2 with disposable files.
 
 | Area | What you get |
 |---|---|
@@ -122,12 +122,20 @@ python3 tools/package_release.py                                                
 
 The build is reproducible. A clean checkout of `v5.3.7` gives a `usbtool.nro` with SHA-256
 `65bf4202d5016dbef237eea273fa357a889b820915088b53f09f2075a5b1354c`. The release zip holds the same file with two
-SDK source filenames shortened (see [TESTING.md](TESTING.md)).
+SDK source filenames shortened (devkitPro build paths); no code differs.
 
 `make check` is a static safety check on the built objects. It fails if the app links anything that could touch
 NAND, save data, system settings or the network. It also checks that every write goes through the path guard, and
-that a move can only delete a source after a checked copy. Host tests (ASan and UBSan, against real FAT and exFAT
-images) are in [TESTING.md](TESTING.md).
+that a move can only delete a source after a checked copy.
+
+Host tests run against real FAT and exFAT images, with ASan and UBSan. Making the images needs dosfstools,
+exfatprogs, mtools, util-linux, e2fsprogs and ntfs-3g; the NTFS and ext4 images check that those formats aren't mounted.
+
+```bash
+podman run --rm --network=none -v "$PWD:/w:Z" -w /w ounce-devkit make host-build
+usbfs2rw/test/mkimages.sh && make host-check
+make ui-preview    # optional: renders the app's screens to ui-preview/*.png
+```
 
 ## How it works
 
@@ -159,7 +167,7 @@ off for that session.
 - kaiHEN, libounce and ounce-devkit by [ouncebrew](https://github.com/ouncebrew). devkitPro and libnx.
 - [FatFs](https://elm-chan.org/fsw/ff/) by ChaN, [Noto Sans](https://github.com/notofonts/latin-greek-cyrillic)
   (SIL OFL 1.1) and [stb_truetype](https://github.com/nothings/stb) by Sean Barrett.
-- Third-party terms are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Third-party license texts are in `licenses/`, `fonts/OFL.txt` and `usbfs2rw/third_party/fatfs/LICENSE.txt`.
 - The source is published so you can read it and reproduce the build. It has no open-source license yet.
 
 Unofficial homebrew. Not affiliated with or endorsed by Nintendo.

@@ -37,7 +37,7 @@ def main():
     dist.mkdir(exist_ok=True)
     archive = dist / f'usbtool-ns2-v{args.version}.zip'
     files = {'switch/usbtool.nro': clean_nro((root / 'usbtool.nro').read_bytes())}
-    for name in ['THIRD_PARTY_NOTICES.md', 'fonts/OFL.txt', 'usbfs2rw/third_party/fatfs/LICENSE.txt']:
+    for name in ['fonts/OFL.txt', 'usbfs2rw/third_party/fatfs/LICENSE.txt']:
         files[name] = (root / name).read_bytes()
     for notice in sorted((root / 'licenses').glob('*.txt')):
         files[notice.relative_to(root).as_posix()] = notice.read_bytes()
