@@ -118,7 +118,7 @@ python3 tools/package_release.py                                                
 ```
 
 The build is reproducible. A clean checkout of `v5.3.7` gives a `usbtool.nro` with SHA-256
-`65bf4202d5016dbef237eea273fa357a889b820915088b53f09f2075a5b1354c`. The release zip holds the same file with two
+`49e283c5fd566110ff580c38586a40be9878415ea5c2fa63c943aaed148a6cf8`. The release zip holds the same file with two
 SDK source filenames shortened (devkitPro build paths); no code differs.
 
 `make check` is a static safety check on the built objects. It fails if the app links anything that could touch

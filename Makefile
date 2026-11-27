@@ -39,7 +39,7 @@ $(BUILD)/$(TARGET).elf: $(APP_OBJS) $(LIBDIR)/build/libusbfs2rw.a
 	$(PREFIX)gcc $(LDFLAGS) $(APP_OBJS) $(LIBS) -o $@
 # hbmenu shows NACP's second field under the title; it has no separate description field.
 $(BUILD)/$(TARGET).nacp: Makefile | $(BUILD)
-	$(DEVKITPRO)/tools/bin/nacptool --create "USB Tool" "Copy and move files between microSD and USB" "5.3.7" $@
+	$(DEVKITPRO)/tools/bin/nacptool --create "USB Tool" "Copy and move files between microSD and USB / ignotusbucius" "5.3.7" $@
 $(NRO): $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).nacp $(MENU_ICON)
 	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --nacp=$(BUILD)/$(TARGET).nacp --icon=$(MENU_ICON)
 
