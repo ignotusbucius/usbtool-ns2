@@ -851,8 +851,13 @@ def check9():
     if any(l not in dt for l in order) or [dt.index(l) for l in order] != sorted(dt.index(l) for l in order):
         fail(n, 'vfs_detach_twin: shared first cluster checked, entry detached (cluster 0, size 0), checked empty, THEN unlinked')
     vr = body(SRC['vfs.c'], 'int vfs_rename(int vol, const char* from, int vol2, const char* to) {', n)
-    for l in ('    if (vol2 != vol) return -EXDEV;', '    if (exists(b, NULL)) return -EEXIST;    // never replaces an existing name'):
+    for l in ('    if (vol2 != vol) return -EXDEV;',
+              '    if (exists(b, NULL) && !case_only(a, b)) return -EEXIST;    // never replaces an existing name'):
         at(vr, l, n, 'vfs_rename: ')
+    # 5.4.0 (usbtool): the only exception is the same name in other ASCII letter case (the same FAT / exFAT entry)
+    co = body(SRC['vfs.c'], 'static int case_only(const char* a, const char* b) {', n)
+    for l in ('        if (x != y) return 0;', '        diff |= *a != *b;', '        if (!*a) return diff;'):
+        at(co, l, n, 'case_only: ')
     ws = body(SRC['vfs.c'], 'long long vfs_seek(VfsFile* f, long long off, int whence) {', n)
     at(ws, '    if (f->writable && (unsigned long long)(base + off) > f_size(&f->fil)) return -EINVAL;    // no allocate-on-seek', n,
        'vfs_seek: ')

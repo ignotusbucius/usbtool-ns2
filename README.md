@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="status" src="https://img.shields.io/badge/status-beta-yellow">
-  <a href="https://github.com/ignotusbucius/usbtool-ns2/releases/latest"><img alt="release" src="https://img.shields.io/badge/release-5.3.7-informational"></a>
+  <a href="https://github.com/ignotusbucius/usbtool-ns2/releases/latest"><img alt="release" src="https://img.shields.io/badge/release-5.4.0-informational"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-Switch%202%20(kaiHEN)-e60012">
   <img alt="usb" src="https://img.shields.io/badge/USB-FAT32%20%7C%20exFAT-087f68">
   <img alt="check" src="https://img.shields.io/badge/copies-SHA--256%20read--back-success">
@@ -29,12 +29,13 @@
 | Feature | Details |
 |---|---|
 | Copy and move | Files or whole folders, both ways. Files that already exist are skipped, not overwritten. |
+| Folders | Y makes a new folder or renames, with the console's keyboard. Move can also put things in another folder on the same drive; that's a rename, so it's instant. |
 | Checked copies | Each file is written as `<name>.ucpart`, read back and compared by SHA-256 and size, then renamed. A move deletes the original only after that check and a drive flush. |
 | Hot-plug | Plug in or pull a drive while the app is running. Pulling it mid-copy fails that copy and the app waits for a drive again. Press + to flush and exit before unplugging. |
 | Drives | FAT12/16/32 and exFAT; whole-disk, MBR and GPT; up to eight volumes per drive. |
 | Speed | About 18–19 MB/s in either direction on my drive, plus the check. Hold Y during a copy to skip the check for that file. |
-| Safety | Copy, move and delete need a 2-second hold. System folders on the SD (`Nintendo`, `kaihen`, `hbmenu.nro` and a few others) are protected. |
-| Controls | Buttons, or touch in handheld mode. Progress shows speed and time left; B stops after the current block. |
+| Safety | Copy, move to the other drive and delete need a 2-second hold of A. The delete dialog opens on "Keep it". System folders on the SD (`Nintendo`, `kaihen`, `hbmenu.nro` and a few others) are protected. |
+| Controls | Buttons, or touch in handheld mode. In a dialog, left and right pick a button, A presses it and B backs out. Progress shows speed and time left; B stops after the current block. |
 
 <p align="center">
   <img src="docs/img/usb-tool-hold-to-copy.png" width="49%" alt="Hold A to confirm a copy; a ring shows hold progress">
@@ -50,6 +51,13 @@
 
 <p align="center"><sub>No drive yet · The same screen a moment after plugging one in (sample files)</sub></p>
 
+<p align="center">
+  <img src="docs/img/usb-tool-move-card.png" width="49%" alt="The move card: hold A to move to USB, or Y for another folder on the microSD">
+  <img src="docs/img/usb-tool-move-within.png" width="49%" alt="Moving a folder into another folder on the microSD: the Put here card">
+</p>
+
+<p align="center"><sub>Move to USB, or to another folder · Putting Photos into Movies (sample files)</sub></p>
+
 ## Limitations
 
 - Switch 2 only.
@@ -61,7 +69,7 @@
 
 ## Install
 
-1. Download `usbtool-ns2-v5.3.7.zip` from [Releases](https://github.com/ignotusbucius/usbtool-ns2/releases/latest).
+1. Download `usbtool-ns2-v5.4.0.zip` from [Releases](https://github.com/ignotusbucius/usbtool-ns2/releases/latest).
 2. Copy its `switch` folder to the root of the microSD card, so you get `sdmc:/switch/usbtool.nro`.
 3. Start USB Tool from hbmenu.
 
@@ -70,13 +78,14 @@ To upgrade, replace `usbtool.nro`. The log is at `sdmc:/switch/usbtool/usbtool.l
 | Button | Action |
 |---|---|
 | Left / Right | Switch pane |
-| Up / Down · L / R | Move · page up/down |
-| A | Open a folder, or select a file |
+| Up / Down · L / R | Scroll · page up/down |
+| A | Open a folder |
+| ZR | Select or unselect a file or folder |
 | B | Go up a folder |
-| ZR | Mark or unmark |
-| X · ZL | Copy · move, then hold A |
-| − | Delete, then hold Y |
-| Y | New folder |
+| X · ZL | Copy · move to the other side, then hold A |
+| ZL, then "Another folder" | Move within the same drive: open the folder it goes to, then ZL |
+| − | Delete: move to Delete, then hold A |
+| Y | New folder or rename |
 | B during a job | Stop |
 | Hold Y during a copy | Skip the check for this file |
 | + | Flush, unmount and exit |
@@ -93,8 +102,8 @@ podman run --rm --network=none -v "$PWD:/w:Z" -w /w ounce-devkit make all check 
 python3 tools/package_release.py                                                    # optional: release zip
 ```
 
-The build is reproducible: `v5.3.7` gives a `usbtool.nro` with SHA-256
-`49e283c5fd566110ff580c38586a40be9878415ea5c2fa63c943aaed148a6cf8`. (The release zip's copy differs only in two
+The build is reproducible: `v5.4.0` gives a `usbtool.nro` with SHA-256
+`8167409d6cc31f88f19c3ea0c6e150b7555f91a899631413995f2888ef1f48b3`. (The release zip's copy differs only in two
 shortened SDK build paths.)
 
 `make check` fails the build if the app links anything that could touch NAND, save data, system settings or the

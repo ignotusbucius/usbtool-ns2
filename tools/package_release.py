@@ -28,7 +28,7 @@ def clean_nro(raw):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='5.3.7')
+    parser.add_argument('--version', default='5.4.0')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('expected a version of the form MAJOR.MINOR.PATCH')

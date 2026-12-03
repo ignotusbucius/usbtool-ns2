@@ -62,7 +62,7 @@ typedef struct {
 } Hit;
 static Hit g_fhit[UI_MAX_FOOT + 2];
 static int g_nfhit;
-static Hit g_chit[3];
+static Hit g_chit[4];
 static int g_nchit, g_card_on;
 static int g_card_x, g_card_y, g_card_w, g_card_h;
 
@@ -885,6 +885,7 @@ static float g_last_ring = -1;
 // far the hold has got (ring 0..1), cue = the hold completed (filled pill, check on the glyph).
 static float card_button(float right, float y, const UiButton* b, int primary, uint32_t pcol, int measure, const UiCard* k) {
     const float gw = glyph_w(b->glyph), lw = text_w(FONT_SEMIBOLD, 19, b->label), w = 18 + gw + 10 + lw + 22, x = right - w;
+    const int bare = b->glyph == UI_G_NONE;    // 5.4.0: a dialog button that is not highlighted and is not B: no glyph
     if (!measure) {
         const int hold = primary && k && k->hold;
         const uint32_t solid = pcol == C_DANGER ? C_DANGER_FILL : C_ACCENT_FILL;
@@ -902,10 +903,11 @@ static float card_button(float right, float y, const UiButton* b, int primary, u
         } else {
             if (primary) rrect(x, y, w, 48, 24, solid, 255);
             else rstroke(x, y, w, 48, 24, 2, C_OUTLINE, 255);
-            glyph(x + 16, y + 24, b->glyph, 0);
+            if (!bare) glyph(x + 16, y + 24, b->glyph, 0);
         }
-        text(FONT_SEMIBOLD, 19, x + 18 + gw + 10, y + 31, primary && !(hold && !k->cue) ? C_ON_ACCENT : C_TEXT, b->label);
-        if (g_nchit < 3) g_chit[g_nchit++] = (Hit){(int)x, (int)y, (int)w, 48, b->bit};
+        text(FONT_SEMIBOLD, 19, bare ? x + (w - lw) / 2 : x + 18 + gw + 10, y + 31,
+             primary && !(hold && !k->cue) ? C_ON_ACCENT : C_TEXT, b->label);
+        if (g_nchit < 4) g_chit[g_nchit++] = (Hit){(int)x, (int)y, (int)w, 48, b->bit};
     }
     return w;
 }
@@ -978,9 +980,18 @@ void ui_draw_card(UiCanvas* c, const UiCard* k) {
     const float bty = y + h - pad - 48;
     float right = x + w - pad;
     const uint32_t pcol = k->kind == UI_CARD_DELETE ? C_DANGER : C_ACCENT;
-    for (int i = 0; i < k->nbtn; i++) right -= card_button(right, bty, &k->btn[i], i == 0, pcol, 0, k) + 12;
-    g_last_ring = k->hold ? (k->cue ? 1.0f : k->ring) : -1;
-    if (k->hint) text_fit(FONT_REGULAR, 16, x + pad, bty + 30, right - x - pad - 8, 0, C_TEXT3, k->hint);
+    // 5.4.0: the highlighted button is filled and shows A (A presses it); B's button shows B (B always backs out); the
+    // others show no glyph. The ring of a hold card is on btn[0], only while it is highlighted.
+    const int fo = k->focus >= 0 && k->focus < k->nbtn ? k->focus : 0;
+    for (int i = 0; i < k->nbtn; i++) {
+        UiButton b = k->btn[i];
+        b.glyph = i == fo ? UI_G_A : b.glyph == UI_G_B ? UI_G_B : UI_G_NONE;
+        UiCard kk = *k;
+        kk.hold = k->hold && i == 0;
+        right -= card_button(right, bty, &b, i == fo, i == 0 ? pcol : C_ACCENT, 0, &kk) + 12;
+    }
+    g_last_ring = k->hold && fo == 0 ? (k->cue ? 1.0f : k->ring) : -1;
+    if (k->hint && !(k->hold && fo != 0)) text_fit(FONT_REGULAR, 16, x + pad, bty + 30, right - x - pad - 8, 0, C_TEXT3, k->hint);
 }
 
 static void bar(float x, float y, float w, float h, double f, uint32_t col) {

@@ -401,6 +401,17 @@ int vfs_detach_twin(int vol, const char* keep, const char* part) {
     return 0;
 }
 
+// 1 when a and b are different strings that differ only in ASCII letter case: on FAT / exFAT the same entry.
+static int case_only(const char* a, const char* b) {
+    int diff = 0;
+    for (;; a++, b++) {
+        const int x = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a, y = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
+        if (x != y) return 0;
+        diff |= *a != *b;
+        if (!*a) return diff;
+    }
+}
+
 int vfs_rename(int vol, const char* from, int vol2, const char* to) {
     if (!vol_ok(vol)) return -ENODEV;
     if (vol2 != vol) return -EXDEV;
@@ -409,7 +420,9 @@ int vfs_rename(int vol, const char* from, int vol2, const char* to) {
     if (rc || (rc = fpath(vol, to, b, sizeof(b)))) return rc;
     if (is_root(a) || is_root(b)) return -EBUSY;
     if (!exists(a, NULL)) return -ENOENT;
-    if (exists(b, NULL)) return -EEXIST;    // never replaces an existing name
+    // never replaces an existing name; a change of letter case only (the same entry) goes on to f_rename, which itself
+    // refuses a name held by another object (FR_EXIST)
+    if (exists(b, NULL) && !case_only(a, b)) return -EEXIST;    // never replaces an existing name
     const FRESULT r = f_rename(a, b);
     after_write_failure(vol);
     return err(r);

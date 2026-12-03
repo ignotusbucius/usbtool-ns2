@@ -1464,6 +1464,137 @@ int delete_tree(const FsOps* fs, const char* const* paths, int n, CopyLogFn log,
 }
 
 // ---- mkdir ----
+// 5.4.0: the first free "New folder" / "New folder (2)" .. "(99)" name in dir (the keyboard's suggestion). 0 or -errno.
+int folder_suggest(const FsOps* fs, const char* dir, char* name, size_t namesz) {
+    for (int i = 1; i <= 99; i++) {
+        char n[32], p[PATH_LIMIT];
+        if (i == 1) snprintf(n, sizeof(n), "New folder");
+        else snprintf(n, sizeof(n), "New folder (%d)", i);
+        if (path_join(p, sizeof(p), dir, n)) return -ENAMETOOLONG;
+        int is_dir = 0;
+        uint64_t sz = 0;
+        const int s = g_stat(fs, p, &is_dir, &sz);
+        if (s == 0) continue;
+        if (s != -ENOENT) return s;
+        snprintf(name, namesz, "%s", n);
+        return 0;
+    }
+    snprintf(name, namesz, "New folder");
+    return 0;
+}
+
+// 1 when a and b differ only in ASCII letter case (FAT and exFAT treat them as the same name).
+static int same_but_case(const char* a, const char* b) {
+    for (;; a++, b++) {
+        const int x = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a, y = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
+        if (x != y) return 0;
+        if (!*a) return 1;
+    }
+}
+
+// 5.4.0: creates the folder <name> in dir. Never over an existing entry. 0 with the path in made, or -errno.
+int make_folder_named(const FsOps* fs, const char* dir, const char* name, char* made, size_t madesz, char* err,
+                      size_t errsz) {
+    if (!path_allowed(dir) || (!path_is_root(dir) && !path_writable(dir)))
+        return msg(err, errsz, "cannot create a folder in %s (protected or not allowed)", dir), -EPERM;
+    if (!name_ok(name) || is_part_name(name)) return msg(err, errsz, "\"%s\": name not valid on FAT/exFAT", name), -EINVAL;
+    char p[PATH_LIMIT];
+    if (path_join(p, sizeof(p), dir, name)) return msg(err, errsz, "path too long"), -ENAMETOOLONG;
+    if (!path_writable(p)) return msg(err, errsz, "%s is protected", p), -EPERM;
+    int is_dir = 0;
+    uint64_t sz = 0;
+    const int s = g_stat(fs, p, &is_dir, &sz);
+    if (s == 0) return msg(err, errsz, "%s already exists as %s", name, is_dir ? "a folder" : "a file"), -EEXIST;
+    if (s != -ENOENT) return msg(err, errsz, "cannot check %s: %s", p, estr(s)), s;
+    const int rc = g_mkdir(fs, p);
+    if (rc) return msg(err, errsz, "cannot create %s: %s", p, estr(rc)), rc;
+    snprintf(made, madesz, "%s", p);
+    return 0;
+}
+
+// 5.4.0: renames the file or folder src to <name> in the same folder. src must be path_deletable (not protected, and
+// holding nothing protected); a half-finished copy (.ucpart) is neither renamed nor made; never over an existing entry
+// (a change of letter case only is passed to the filesystem). 0 with the new path in out (src itself when the name is
+// unchanged), or -errno.
+int rename_entry(const FsOps* fs, const char* src, const char* name, char* out, size_t outsz, char* err, size_t errsz) {
+    if (!path_deletable(src)) return msg(err, errsz, "%s is protected", src), -EPERM;
+    if (is_part_name(src)) return msg(err, errsz, "%s is a half-finished copy (delete it instead)", path_base(src)), -EPERM;
+    if (!name_ok(name) || is_part_name(name)) return msg(err, errsz, "\"%s\": name not valid on FAT/exFAT", name), -EINVAL;
+    char dir[PATH_LIMIT], dst[PATH_LIMIT];
+    if (path_parent(dir, sizeof(dir), src) || path_join(dst, sizeof(dst), dir, name))
+        return msg(err, errsz, "path too long"), -ENAMETOOLONG;
+    if (!strcmp(src, dst)) return snprintf(out, outsz, "%s", src), 0;
+    if (!path_writable(dst)) return msg(err, errsz, "%s is protected", dst), -EPERM;
+    int rc = fs->drive_ok ? fs->drive_ok(fs->ctx, src) : 0;
+    if (rc) return msg(err, errsz, "the drive of %s is not usable: %s", src, estr(rc)), rc;
+    if (!same_but_case(path_base(src), name)) {
+        int is_dir = 0;
+        uint64_t sz = 0;
+        const int s = g_stat(fs, dst, &is_dir, &sz);
+        if (s == 0) return msg(err, errsz, "%s already exists as %s", name, is_dir ? "a folder" : "a file"), -EEXIST;
+        if (s != -ENOENT) return msg(err, errsz, "cannot check %s: %s", dst, estr(s)), s;
+    }
+    rc = g_rename(fs, src, dst);
+    if (rc) return msg(err, errsz, "cannot rename %s: %s", src, estr(rc)), rc;
+    if (fs->flush) (void)fs->flush(fs->ctx, dst);    // USB: the new name reaches the drive now, not at exit
+    snprintf(out, outsz, "%s", dst);
+    return 0;
+}
+
+// 5.4.0: moves files and folders into another folder of the same volume by renaming them: no copy, so nothing is ever
+// half-written or in two places. Every source is checked before anything moves: path_deletable, not a .ucpart, on
+// dst_dir's volume, not already in dst_dir, not dst_dir or a folder holding it, no two sources with one name, and no
+// entry of that name in dst_dir (never overwritten). Then each is renamed in turn; the first error stops the rest.
+// 0 with *moved = n, or -errno with *moved = how many moved before it.
+int move_within(const FsOps* fs, const char* const* srcs, int n, const char* dst_dir, int* moved, char* err,
+                size_t errsz) {
+    *moved = 0;
+    if (!path_allowed(dst_dir) || (!path_is_root(dst_dir) && !path_writable(dst_dir)))
+        return msg(err, errsz, "%s is protected or not allowed", dst_dir), -EPERM;
+    int is_dir = 0;
+    uint64_t sz = 0;
+    int rc = g_stat(fs, dst_dir, &is_dir, &sz);
+    if (rc) return msg(err, errsz, "cannot open %s: %s", dst_dir, estr(rc)), rc;
+    if (!is_dir) return msg(err, errsz, "%s is not a folder", dst_dir), -ENOTDIR;
+    char dst[PATH_LIMIT], par[PATH_LIMIT];
+    for (int i = 0; i < n; i++) {
+        const char* s = srcs[i];
+        if (!path_deletable(s)) return msg(err, errsz, "%s is protected", s), -EPERM;
+        if (is_part_name(s)) return msg(err, errsz, "%s is a half-finished copy (delete it instead)", path_base(s)), -EPERM;
+        if (path_root(s) != path_root(dst_dir)) return msg(err, errsz, "%s is on another drive", s), -EXDEV;
+        if (path_parent(par, sizeof(par), s) || path_join(dst, sizeof(dst), dst_dir, path_base(s)))
+            return msg(err, errsz, "%s: path too long", s), -ENAMETOOLONG;
+        if (!strcmp(par, dst_dir)) return msg(err, errsz, "%s is already in that folder (same folder)", path_base(s)), -EINVAL;
+        if (path_within(s, dst_dir)) return msg(err, errsz, "%s can't go inside itself (folder into itself)", path_base(s)), -EINVAL;
+        if (!path_writable(dst)) return msg(err, errsz, "%s is protected", dst), -EPERM;
+        for (int j = 0; j < i; j++)
+            if (same_but_case(path_base(srcs[j]), path_base(s)))
+                return msg(err, errsz, "%s already exists as another selected item", path_base(s)), -EEXIST;
+        rc = g_stat(fs, s, &is_dir, &sz);
+        if (rc) return msg(err, errsz, "cannot check %s: %s", s, estr(rc)), rc;
+        rc = g_stat(fs, dst, &is_dir, &sz);
+        if (rc == 0) return msg(err, errsz, "%s already exists as %s", path_base(s), is_dir ? "a folder" : "a file"), -EEXIST;
+        if (rc != -ENOENT) return msg(err, errsz, "cannot check %s: %s", dst, estr(rc)), rc;
+    }
+    rc = fs->drive_ok ? fs->drive_ok(fs->ctx, dst_dir) : 0;
+    if (rc) return msg(err, errsz, "the drive of %s is not usable: %s", dst_dir, estr(rc)), rc;
+    for (int i = 0; i < n; i++) {
+        if (path_join(dst, sizeof(dst), dst_dir, path_base(srcs[i]))) {
+            rc = -ENAMETOOLONG;
+            msg(err, errsz, "%s: path too long", srcs[i]);
+            break;
+        }
+        rc = g_rename(fs, srcs[i], dst);
+        if (rc) {
+            msg(err, errsz, "cannot move %s: %s", srcs[i], estr(rc));
+            break;
+        }
+        (*moved)++;
+    }
+    if (fs->flush) (void)fs->flush(fs->ctx, dst_dir);    // USB: the moves reach the drive now, not at exit
+    return rc;
+}
+
 int make_folder(const FsOps* fs, const char* dir, char* made, size_t madesz, char* err, size_t errsz) {
     if (!path_allowed(dir) || (!path_is_root(dir) && !path_writable(dir)))
         return msg(err, errsz, "cannot create a folder in %s (protected or not allowed)", dir), -EPERM;

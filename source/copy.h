@@ -158,3 +158,15 @@ int delete_plan(const FsOps* fs, const char* const* paths, int n, uint64_t* file
 int delete_tree(const FsOps* fs, const char* const* paths, int n, CopyLogFn log, void* lctx, char* err, size_t errsz);
 // Creates "New folder", or "New folder (2)" .. "(99)" when taken, in dir. 0 with the path in made, or -errno.
 int make_folder(const FsOps* fs, const char* dir, char* made, size_t madesz, char* err, size_t errsz);
+// 5.4.0: the first free "New folder" / "New folder (N)" name in dir, for the keyboard to suggest. 0 or -errno.
+int folder_suggest(const FsOps* fs, const char* dir, char* name, size_t namesz);
+// 5.4.0: creates the folder <name> in dir, never over an existing entry. 0 with the path in made, or -errno.
+int make_folder_named(const FsOps* fs, const char* dir, const char* name, char* made, size_t madesz, char* err,
+                      size_t errsz);
+// 5.4.0: renames src (path_deletable, not a .ucpart) to <name> in its folder, never over an existing entry; on USB the
+// drive is flushed after. 0 with the new path in out, or -errno.
+int rename_entry(const FsOps* fs, const char* src, const char* name, char* out, size_t outsz, char* err, size_t errsz);
+// 5.4.0: moves srcs into dst_dir on the same volume by renaming (no copy); every source is checked first, nothing is
+// overwritten. 0 with *moved = n, or -errno with *moved = how many moved before the error.
+int move_within(const FsOps* fs, const char* const* srcs, int n, const char* dst_dir, int* moved, char* err,
+                size_t errsz);

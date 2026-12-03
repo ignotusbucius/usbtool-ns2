@@ -11,7 +11,7 @@ and may open no filesystem but the SD card (and usbfs2rw's USB volumes).
   check A3  source: main.c's only "sdmc:" strings are the log folder / file and the SD root, one fopen (the log, "a"),
             two mkdir (the log folders), no other file call (5.0.0: one read-only statvfs of the volume root, for the
             free-space bar, path_allowed-gated); every user-file write goes through copy.c's copy_run / delete_tree /
-            make_folder on g_console_fs.
+            make_folder on g_console_fs; (5.4.0) plus make_folder_named and rename_entry, each called once.
   check A4  source: fsops.c gates each op on paths.c first (mutators: path_writable; reads: path_allowed), exactly one
             POSIX call per op, open() only O_RDONLY or O_WRONLY|O_CREAT|O_EXCL; copy.c calls each FsOps path op only
             inside its one g_* gate (path_allowed / path_writable); paths.c's prefixes (sdmc:/, ums0..7:/) and its
@@ -19,6 +19,8 @@ and may open no filesystem but the SD card (and usbfs2rw's USB volumes).
   check A5  machine code of fsops.o: every mkdir / unlink / rmdir / rename / open call is unreachable without the
             path_writable (open for reading: path_allowed) call and from its false edge.
   check A6  the verify-before-rename rule in copy.c: the rename to the final name follows the sha256 + size compare.
+            (5.4.0) The one other g_rename is rename_entry's (a user rename): path_deletable first, never from or to a
+            .ucpart name, never over an existing entry.
   check A7  move (v4): a source file is deleted (drop_source) only when copy_file reported made = 1 (set only after the
             verified rename, or after an existing destination file compared equal by size + sha256); the deletion is
             path_deletable-gated (never a protected path or a parent of one), needs the source drive usable, resolves a
@@ -245,7 +247,12 @@ IMPORTS = {
             'framebufferBegin framebufferClose framebufferCreate framebufferEnd framebufferMakeLinear nwindowGetDefault '
             'hidGetTouchScreenStates hidInitializeTouchScreen malloc statvfs strchr strstr '
             'ui_clear ui_dim ui_draw_card ui_draw_main ui_draw_progress ui_fmt_dur ui_fmt_size ui_hit_card ui_hit_footer ui_hit_pane '
-            'ui_init ui_to_rgb565',
+            'ui_init ui_to_rgb565 '
+            # 5.4.0: the keyboard (osk.c) and the named-folder / rename engine calls
+            'folder_suggest make_folder_named osk_text path_deletable rename_entry move_within',
+    # 5.4.0: the system keyboard (the swkbd library applet): no file, no fs call
+    'osk': 'swkbdClose swkbdConfigMakePresetDefault swkbdConfigSetGuideText swkbdConfigSetHeaderText '
+           'swkbdConfigSetInitialText swkbdConfigSetOkButtonText swkbdCreate swkbdShow',
     # 5.0.0: the renderer and the font (stb_truetype over the two embedded TTF files): memory + math only
     'ui': 'font_glyph font_init font_kern memcpy memset snprintf strchr strlen '
           'atan2f cosf sinf',    # 5.3.0: the hold ring (an arc around the key glyph)
@@ -268,7 +275,7 @@ def checkA2():
         extra = sorted(got - allowed)
         if extra:
             fail(n, f'{o}.o imports outside its allow-list: {extra}')
-    for o in ('paths', 'copy', 'shatest', 'ui', 'font'):
+    for o in ('paths', 'copy', 'shatest', 'ui', 'font', 'osk'):
         if set(undefined(f'{BUILD}/{o}.o')) & (MUTATORS | {'read', 'write', 'close', 'stat', 'statvfs', 'opendir', 'fopen'}):
             fail(n, f'{o}.o calls a file function (must be pure)')
     if set(undefined(f'{BUILD}/main.o')) & MUTATORS != {'fopen', 'mkdir'}:
@@ -305,6 +312,9 @@ def checkA3():
                  ('delete_tree(FS, src, n, engine_log, NULL, err, sizeof(err))', 1),
                  ('move_run(FS, src, n, t->path, progress, &g, engine_log, NULL, &res, err, sizeof(err))', 1),
                  ('make_folder(FS, p->path, made, sizeof(made), err, sizeof(err))', 1),
+                 ('rc = make_folder_named(FS, p->path, name, made, sizeof(made), err, sizeof(err));', 1),
+                 ('const int rc = rename_entry(FS, src, name, out, sizeof(out), err, sizeof(err));', 1),
+                 ('const int rc = move_within(FS, src, g_ncut, p->path, &moved, err, sizeof(err));', 1),
                  ('static const FsOps* const FS = &g_console_fs;', 1)):
         if count(m, c) != k:
             fail(n, f'main.c: {c!r} not exactly {k}x')
@@ -329,7 +339,7 @@ def checkA3():
         fail(n, '__appInit mounts the SD card and nothing else')
     print('check A3: main.c: "sdmc:" only in the log folder/file and SD-root defines, no other device string, one fopen '
           '(log, "a"), two mkdir (log folders), no other file call; user files only via copy_run / delete_tree / '
-          'make_folder on g_console_fs; __appInit mounts only the SD card')
+          'make_folder / make_folder_named / rename_entry / move_within on g_console_fs; __appInit mounts only the SD card')
 
 
 # ---------------------------------------------------------------- A4
@@ -551,10 +561,31 @@ def checkA6():
     ordered('static void copy_poll(RunCtx* r, uint64_t start, int* cancelled) {',
             '    if (action == COPY_SKIP_CHECK && r->pr.skip_allowed && !r->move) r->pr.skip_pending = 1;',
             '    else if (action) *cancelled = 1;')
-    if count(c, 'g_rename(') != 2 or count(c, 'g_create(') != 4:
-        fail(n, 'one final rename; one stage-create site per mutually exclusive branch')
+    if count(c, 'g_rename(') != 4 or count(c, 'g_create(') != 4:
+        fail(n, 'one final rename + rename_entry\'s + move_within\'s; one stage-create site per mutually exclusive branch')
+    mw = ordered('int move_within(const FsOps* fs, const char* const* srcs, int n, const char* dst_dir, int* moved, char* err,',
+                 '        if (!path_deletable(s)) return msg(err, errsz, "%s is protected", s), -EPERM;',
+                 '        if (is_part_name(s)) return msg(err, errsz, "%s is a half-finished copy (delete it instead)", path_base(s)), -EPERM;',
+                 '        if (path_root(s) != path_root(dst_dir)) return msg(err, errsz, "%s is on another drive", s), -EXDEV;',
+                 '        if (path_within(s, dst_dir)) return msg(err, errsz, "%s can\'t go inside itself (folder into itself)", path_base(s)), -EINVAL;',
+                 '        if (!path_writable(dst)) return msg(err, errsz, "%s is protected", dst), -EPERM;',
+                 '        if (rc == 0) return msg(err, errsz, "%s already exists as %s", path_base(s), is_dir ? "a folder" : "a file"), -EEXIST;',
+                 '        rc = g_rename(fs, srcs[i], dst);')
+    if count(mw, 'g_rename(') != 1:
+        fail(n, 'move_within: one g_rename, after every source passed its checks')
+    ren = ordered('int rename_entry(const FsOps* fs, const char* src, const char* name, char* out, size_t outsz, char* err, size_t errsz) {',
+                  '    if (!path_deletable(src)) return msg(err, errsz, "%s is protected", src), -EPERM;',
+                  '    if (is_part_name(src)) return msg(err, errsz, "%s is a half-finished copy (delete it instead)", path_base(src)), -EPERM;',
+                  '    if (!name_ok(name) || is_part_name(name)) return msg(err, errsz, "\\"%s\\": name not valid on FAT/exFAT", name), -EINVAL;',
+                  '    if (!path_writable(dst)) return msg(err, errsz, "%s is protected", dst), -EPERM;',
+                  '        const int s = g_stat(fs, dst, &is_dir, &sz);',
+                  '        if (s != -ENOENT) return msg(err, errsz, "cannot check %s: %s", dst, estr(s)), s;',
+                  '    rc = g_rename(fs, src, dst);')
+    if ren[0] != '    if (!path_deletable(src)) return msg(err, errsz, "%s is protected", src), -EPERM;' or count(ren, 'g_rename(') != 1:
+        fail(n, 'rename_entry: path_deletable first, one g_rename after the name and existence checks')
     print('check A6: exclusive .ucpart with serial I/O or joined SD worker; only verified data or '
-          'Copy-only opt-in with a size check can reach the final rename')
+          'Copy-only opt-in with a size check can reach the final rename; rename_entry: path_deletable, no .ucpart, '
+          'no existing entry before its one g_rename; move_within: every source checked before its renames')
 
 
 # ---------------------------------------------------------------- A7
@@ -639,12 +670,17 @@ def checkA7():
             '        if (strlen(kProtected[i]) > strlen(p) && within_nocase(p, kProtected[i])) return 1;', '    return 0;']:
         fail(n, 'paths.c path_holds_protected')
     m = code_lines('source/main.c')
-    if count(m, '        else if (act & HidNpadButton_ZL) do_transfer(&pad, 1);') != 1 or             count(m, '        else if (act & HidNpadButton_X) do_transfer(&pad, 0);') != 1:
+    if count(m, '        else if (act & HidNpadButton_ZL) g_ncut ? do_put_menu(&pad) : do_transfer(&pad, 1);') != 1 or             count(m, '        else if (act & HidNpadButton_X) do_transfer(&pad, 0);') != 1:
         fail(n, 'main.c: X = copy, ZL = move')
     dt = body(m, 'static void do_transfer(PadState* pad, int move) {', n)
-    ca = [i for i, l in enumerate(dt) if l == '    if (!(ask(pad, &card) & HidNpadButton_A)) {']
+    # 5.4.0: the answer is kept; Y (another folder on this drive) only starts picking a folder and returns
+    aq = [i for i, l in enumerate(dt) if l == '    const u64 ans = ask(pad, &card);']
+    ca = [i for i, l in enumerate(dt) if l == '    if (!(ans & HidNpadButton_A)) {']
     ra = [i for i, l in enumerate(dt) if 'move_run(' in l or 'copy_run(' in l]
-    if count(m, 'ask(pad, &card)') != 2 or len(ca) != 1 or dt[ca[0] + 1:ca[0] + 3] != ['        note("%s cancelled", what);', '        return;'] \
+    if count(m, 'ask(pad, &card)') != 2 or len(aq) != 1 or len(ca) != 1 or ca[0] != aq[0] + 6 \
+            or dt[aq[0] + 1:aq[0] + 6] != ['    if (here_ok && (ans & HidNpadButton_Y)) {', '        say("%s", "");', '        do_cut();',
+                                           '        return;', '    }'] \
+            or dt[ca[0] + 1:ca[0] + 3] != ['        note("%s cancelled", what);', '        return;'] \
             or not ra or min(ra) < ca[0]:
         fail(n, 'main.c: the copy / move confirm needs A (5.0.0: the card), before copy_run / move_run')
     dd = body(m, 'static void do_delete(PadState* pad) {', n)
@@ -653,30 +689,39 @@ def checkA7():
     if len(cy) != 1 or dd[cy[0] + 1:cy[0] + 3] != ['        note("delete cancelled");', '        return;'] or len(rd) != 1 or rd[0] < cy[0]:
         fail(n, 'main.c: the delete confirm needs Y, before delete_tree')
     ak = body(m, 'static u64 ask(PadState* pad, const UiCard* card) {', n)
-    if count(ak, '                b = h == UINT64_MAX ? (u64)HidNpadButton_B : h;') != 1 or count(ak, 'padGetButtonsDown(pad)') != 1:
+    # 5.4.0: D-pad moves the highlight, A presses it, B backs out, a tap presses a button; nothing else answers.
+    # 5.3.0 (kept): a hold card returns its action (hb = btn[0]) only from the completed-hold block, after HOLD_NS of
+    # A held while btn[0] is highlighted (at_hold) from a press that began after the card opened (armed), or a finger.
+    if count(ak, 'padGetButtonsDown(pad)') != 1 or count(ak, '                if (h == UINT64_MAX) return HidNpadButton_B;    // a tap outside the card: back') != 1:
         fail(n, 'ask(): the buttons pressed, or a tap: a card button = its bit, outside the card = B')
-    # 5.3.0: hold to confirm. A hold card returns its action button only from the completed-hold block, only for that
-    # button (hb = btn[0]), from a press that began after the card opened (armed), after HOLD_NS = 2.0 s of ring
     rets = [l.strip() for l in ak if 'return ' in l]
-    hold = ['        const u64 hb = card->hold ? card->btn[0].bit : 0;    // the button to hold (0: any button answers)',
-            '        int armed = !(padGetButtons(pad) & hb);',
-            '            if (!hb && b) return b;    // an instant card: any button answers',
-            '            if (hb && (b & HidNpadButton_B)) return HidNpadButton_B;    // B, Back or a tap outside: at once',
-            '                if (!(held & hb)) armed = 1;',
-            '                const int pressing = (armed && (held & hb)) || finger;',
+    hold = ['        const u64 hb = card->hold ? card->btn[0].bit : 0;    // the action to hold (0: no hold on this card)',
+            '        int armed = !(padGetButtons(pad) & HidNpadButton_A);',
+            '            const int at_hold = hb && fo == 0;',
+            '                if (!(held & HidNpadButton_A)) armed = 1;',
+            '                const int finger = tt.down && tt.armed && !toff && ui_hit_card(tt.x, tt.y) == hb;',
+            '                const int pressing = (at_hold && armed && (held & HidNpadButton_A)) || finger;',
             '                    f = f0 + armTicksToNs(now - hold_at) / (double)HOLD_NS;',
             '                if (f >= 1) {    // the hold completed: the ring closes, a check on the glyph, then the action']
     fi = [i for i, l in enumerate(ak) if l == hold[-1]]
-    if any(count(ak, l) != 1 for l in hold) or rets != ['if (!hb && b) return b;    // an instant card: any button answers',
-            'if (hb && (b & HidNpadButton_B)) return HidNpadButton_B;    // B, Back or a tap outside: at once', 'return hb;',
-            'return 0;'] or len(fi) != 1 or ak[fi[0] + 4] != '                    return hb;' \
+    if any(count(ak, l) != 1 for l in hold) or rets != [
+            'if (h == UINT64_MAX) return HidNpadButton_B;    // a tap outside the card: back',
+            'if (h && h != hb) return h;                     // a tapped button (the action of a hold card is held)',
+            'if (b & HidNpadButton_B) return HidNpadButton_B;    // B: back, at once',
+            'if (k.nbtn == 0) return HidNpadButton_A;',
+            'if (k.btn[fo].bit != hb) return k.btn[fo].bit;', 'return hb;', 'return 0;'] \
+            or count(ak, '            if (!at_hold && (b & HidNpadButton_A)) {') != 1 \
+            or len(fi) != 1 or ak[fi[0] + 4] != '                    return hb;' \
             or count(m, '#define HOLD_NS 2000000000ULL      // 5.3.0: a confirm card\'s action button must be held this long') != 1:
-        fail(n, 'ask(): a hold card returns its action button only after a full 2.0 s hold of that button, begun after '
-                'the card opened (5.3.0)')
-    if count(m, 'UiCard card = {.kind = move ? UI_CARD_MOVE : UI_CARD_COPY, .title = ct, .nline = 0, .nbtn = 2, .hold = 1};') != 1 \
+        fail(n, 'ask(): a hold card returns its action button only after a full 2.0 s hold of A on it, begun after '
+                'the card opened (5.3.0 / 5.4.0)')
+    if count(m, 'UiCard card = {.kind = move ? UI_CARD_MOVE : UI_CARD_COPY, .title = ct, .nline = 0, .nbtn = here_ok ? 3 : 2, .hold = 1};') != 1 \
+            or count(m, '    card.btn[0] = (UiButton){HidNpadButton_A, move ? (no_flush ? "Copy only" : "Move") : "Copy", UI_G_A, NULL, 0};') != 1 \
+            or count(m, '        card.btn[1] = (UiButton){HidNpadButton_Y, s->usb ? "Another USB folder" : "Another microSD folder", UI_G_Y, NULL, 0},') != 1 \
             or count(m, 'UiCard card = {.kind = UI_CARD_DELETE, .title = ct, .nline = 2, .nbtn = 2, .hold = 1};') != 1 \
-            or count(m, '.hold = 1') != 2 or count(m, 'card.btn[0] = (UiButton){HidNpadButton_Y, "Delete", UI_G_Y, NULL, 0};') != 1:
-        fail(n, 'the copy / move and delete cards are hold cards; delete holds Y (5.3.0)')
+            or count(m, '.hold = 1') != 2 or count(m, 'card.btn[0] = (UiButton){HidNpadButton_Y, "Delete", UI_G_Y, NULL, 0};') != 1 \
+            or count(m, '    card.focus = 1;    // 5.4.0: the highlight starts on "Keep it": move right to Delete, then hold A') != 1:
+        fail(n, 'the copy / move and delete cards are hold cards; the delete card opens on "Keep it" (5.3.0 / 5.4.0)')
     print('check A7: move: a source file deleted only after copy_file set made (verified rename, or an equal existing '
           'file), path_deletable + drive check + twin resolve + one g_unlink; a source folder removed only when empty, '
           'after all its entries; move_plan walks every source entry with path_deletable first; ZL = move, A confirms; '
@@ -706,8 +751,16 @@ def checkA8():
         pass
     elif [l if i != 1 else None for i, l in enumerate(dt[7:11])] != nf or not dt[8].startswith('        note("%s refused: no picture') \
             or [l if i != 1 else None for i, l in enumerate(dd[1:5])] != nf or not dd[2].startswith('        note("delete refused: no picture') \
-            or count(m, 'if (!g_fb_ok) {') != 2 or count(m, 'g_fb_ok = ') != 2:
+            or count(m, 'if (!g_fb_ok) {') != 4 or count(m, 'g_fb_ok = ') != 2:
         fail(n, 'do_transfer / do_delete refuse first thing when there is no picture (5.0.1)')
+    nm = body(m, 'static void do_name_menu(PadState* pad) {', n)    # 5.4.0: the new folder / rename card too
+    if not os.environ.get('USBCOPY_NO_SOURCE_PINS') and ([l if i != 1 else None for i, l in enumerate(nm[1:5])] != nf
+                                                         or not nm[2].startswith('        note("new folder / rename refused: no picture')):
+        fail(n, 'do_name_menu refuses first thing when there is no picture (5.4.0)')
+    pm = body(m, 'static void do_put_menu(PadState* pad) {', n)    # 5.4.0: the put-here card (ZL while moving)
+    if not os.environ.get('USBCOPY_NO_SOURCE_PINS') and ([l if i != 1 else None for i, l in enumerate(pm[1:5])] != nf
+                                                         or not pm[2].startswith('        note("put here refused: no picture')):
+        fail(n, 'do_put_menu refuses first thing when there is no picture (5.4.0)')
     mb = body(m, 'int main(void) {', n)
     ti = [i for i, l in enumerate(mb) if l == '    hidInitializeTouchScreen();']
     lb = body(m, 'static void log_line(const char* line) {', n)
@@ -725,7 +778,7 @@ def checkA8():
     print('check A8: the SHA-256 self-test (hw + sw, 4 fixed vectors incl. a 1 MiB pattern in 1/63/64/65/4096-byte pieces) '
           'runs in main() before the main loop; g_sha_bad starts 1 and only the self-test clears it; do_transfer refuses '
           'copy and move first thing when it failed; copy_run / move_run only from do_transfer; (5.0.1) with no picture '
-          'copy / move / delete are refused first thing; the touch init follows its flushed + fsynced log line')
+          'copy / move / delete (5.4.0: and the new folder / rename card) are refused first thing; the touch init follows its flushed + fsynced log line')
 
 
 def main():

@@ -34,6 +34,7 @@
 #include "ui.h"
 #include "usbfs2.h"
 #include "fsops.h"
+#include "osk.h"
 #include <time.h>
 
 int app_main(void);
@@ -97,7 +98,8 @@ static u64 g_frames;
 static const char* const kShot[] = {"main", "usb-empty", "copy-confirm", "move-confirm-nosync", "delete-confirm",
                                     "progress", "hotswap-toast", "error", "hold-copy-25", "hold-copy-75",
                                     "hold-copy-retreat", "hold-copy-complete", "hold-delete-25", "hold-delete-75",
-                                    "hold-delete-retreat", "hold-delete-complete", "stopping", "main-selected"};
+                                    "hold-delete-retreat", "hold-delete-complete", "stopping", "main-selected",
+                                    "name-menu", "moving", "move-put", "move-card"};
 
 NWindow* nwindowGetDefault(void) { return NULL; }
 Result framebufferCreate(Framebuffer* fb, NWindow* win, u32 width, u32 height, u32 format, u32 num_fbs) {
@@ -321,6 +323,22 @@ int usbfs2_unmount(void) {
 }
 void usbfs2_exit(void) { ev("usbfs2_exit"); }
 
+// ---- the system keyboard (5.4.0): g_osk is what it answers; OSK_OK types g_osk_text (NULL: accepts the text it was
+// given). The last call's header and initial text are kept for the checks.
+static int g_osk = OSK_OK, g_osk_calls;
+static const char* g_osk_text;
+int osk_text(const char* header, const char* guide, const char* initial, const char* ok, char* out, size_t n,
+             uint32_t* rc) {
+    (void)guide, (void)ok;
+    g_osk_calls++;
+    ev("osk %s [%s]", header, initial);
+    *rc = g_osk == OSK_UNAVAILABLE ? 0x2a7cu : 0;
+    if (n) out[0] = 0;
+    if (g_osk != OSK_OK) return g_osk;
+    snprintf(out, n, "%s", g_osk_text ? g_osk_text : initial);
+    return OSK_OK;
+}
+
 // ---- scenarios
 static int run(const char* name, int inject, const u64* script, int n, char* events, size_t evsz);
 static void read_log(char* lg, size_t n) {
@@ -407,7 +425,8 @@ int main(int argc, char** argv) {
     if (argc > 3 && !strcmp(argv[2], "--preview")) return preview(work, argv[3]);
     if (argc > 2 && !strcmp(argv[2], "--latency")) return latency(work);
     char cmd[1200];
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/sdmc:/Big' '%s/ums0:'", work, work);
+    // 5.4.0: a fresh sandbox every run (a failed run used to leave folders that shifted the rows of the next one)
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s/sdmc:' '%s/ums0:' && mkdir -p '%s/sdmc:/Big' '%s/ums0:'", work, work, work, work);
     if (system(cmd) || chdir(work)) return 2;
     unlink("ums0:/Big/big.bin");    // a previous run's results (the scenarios below must create neither)
     unlink("ums0:/Big/big.bin.ucpart");
@@ -492,7 +511,7 @@ int main(int argc, char** argv) {
               strstr(lg2, "move cancelled") && access("sdmc:/Big/big.bin", F_OK) == 0,
           "nosync: confirm lines 2 and 3 say copy only / kept:\n%.3000s", lg2);
     CHECK(strstr(lg2, "card: ! This drive can't confirm writes, so your originals stay on the microSD.") &&
-              strstr(lg2, "card: [A Copy only] [B Back]") && strstr(lg2, "card:   1 existing file skipped\n") &&
+              strstr(lg2, "card: [A Copy only] [Y Another microSD folder] [B Back]") && strstr(lg2, "card:   1 existing file skipped\n") &&
               !strstr(lg2, "count as moved") && !strstr(lg2, "Originals are deleted"),
           "nosync: the move card says copy only, originals kept:\n%.3000s", lg2);
     g_nosync = 0;
@@ -536,7 +555,7 @@ int main(int argc, char** argv) {
         read_log(lg2, sizeof(lg2));
         CHECK(rc == 0 && in_order(e, seq, 6) && strstr(lg2, "card: Move Big to USB?\n") &&
                   strstr(lg2, "card:   Originals are deleted once their copies check out.") &&
-                  strstr(lg2, "card:   1 file \xc2\xb7 1 folder \xc2\xb7 3.0 MB  (") && strstr(lg2, "card: [A Move] [B Back]") && !strstr(lg2, "card: ! ") && strstr(lg2, "move cancelled") &&
+                  strstr(lg2, "card:   1 file \xc2\xb7 1 folder \xc2\xb7 3.0 MB  (") && strstr(lg2, "card: [A Move] [Y Another microSD folder] [B Back]") && !strstr(lg2, "card: ! ") && strstr(lg2, "move cancelled") &&
                   access("sdmc:/Big/big.bin", F_OK) == 0, "movecard:\n%.3000s", lg2);
         printf("ui movecard: ZL: \"Move Big to USB?\", \"1 file \u00b7 1 folder \u00b7 3.0 MB\", originals deleted once their copies check out; "
                "B cancels, nothing changed\n");
@@ -564,16 +583,16 @@ int main(int argc, char** argv) {
         read_log(lg2, sizeof(lg2));
         CHECK(rc == 0 && in_order(e, seq, 6) && access("sdmc:/Big/big.bin", F_OK) == 0 && strstr(lg2, "delete cancelled") &&
                   !strstr(lg2, "deleted 1 files"), "deletea: A never deletes:\n%s\n%.2000s", e, lg2);
-        printf("ui deletea: - then A: A does nothing on the delete card; nothing deleted (only a held Y deletes)\n");
+        printf("ui deletea: - then A: the card opens on \"Keep it\", so A keeps it; nothing deleted\n");
     }
     // deletetap: - then a tap on the card's body (nothing), a tap outside the card (= B): nothing is deleted
     {
         // 5.3.0: then Y held 2.1 s: the card must be gone (the tap outside left it at once), so Y is the main view's
-        // "new folder", never the delete
+        // "new folder" card (5.4.0: A on its highlighted New folder), never the delete
         static const u64 st2[] = {HidNpadButton_Minus, T_DOWN(640, 360), 0, T_UP, 0, 0, T_DOWN(30, 700), 0, T_UP, 0,
-                                  HOLD(HidNpadButton_Y), ADV(2100), RELEASE(HidNpadButton_Y), 0};
+                                  HOLD(HidNpadButton_Y), ADV(2100), RELEASE(HidNpadButton_Y), 0, HidNpadButton_A, 0};
         unlink("sdmc:/switch/usbtool/usbtool.log");
-        rc = run("deletetap", INJ_IDLE, st2, 14, e, sizeof(e));
+        rc = run("deletetap", INJ_IDLE, st2, 16, e, sizeof(e));
         read_log(lg2, sizeof(lg2));
         const char* c = strstr(lg2, "card: Delete");
         const char* k = strstr(lg2, "delete cancelled");
@@ -590,7 +609,8 @@ int main(int argc, char** argv) {
         static const u64 tt[] = {T_DOWN(300, 248), 0, T_UP, 0, HidNpadButton_X, 0, HidNpadButton_B, 0,
                                  T_DOWN(300, 208), 0, T_UP, 0, T_DOWN(300, 208), 0, T_UP, 0,
                                  T_FOOT(HidNpadButton_X), 0, T_UP, 0, 0, T_CARD(HidNpadButton_B), 0, T_UP, 0,
-                                 T_DOWN(900, 400), 0, T_UP, 0, T_FOOT(HidNpadButton_Y), 0, T_UP, 0, 0};
+                                 T_DOWN(900, 400), 0, T_UP, 0, T_FOOT(HidNpadButton_Y), 0, T_UP, 0, 0,
+                                 T_CARD(HidNpadButton_Y), 0, T_UP, 0, 0};
         unlink("sdmc:/switch/usbtool/usbtool.log");
         rmdir("ums0:/New folder");
         rc = run("touch", INJ_IDLE, tt, (int)(sizeof(tt) / sizeof(tt[0])), e, sizeof(e));
@@ -604,7 +624,231 @@ int main(int argc, char** argv) {
               "touch: select, open, X, B, pane, Y:\n%s\n%.3000s", e, lg2);
         rmdir("ums0:/New folder");
         printf("ui touch: tap row 2 = select it (X: the copy card for \"switch\", B), tap row 1, tap again = open (sdmc:/Big), footer X = the copy card for big.bin, its B = "
-               "cancel, tap the USB pane, footer Y = \"created ums0:/New folder\"\n");
+               "cancel, tap the USB pane, footer Y, the card's New folder = \"created ums0:/New folder\"\n");
+    }
+    // 5.4.0: new folder / rename. The SD pane opens on "Big" (row 0); "switch" holds USB Tool's own folder (protected).
+    {
+        static const u64 sn1[] = {HidNpadButton_Y, 0, HidNpadButton_A, 0, 0};
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        g_osk_text = "Photos 2026";
+        rc = run("mkdirnamed", INJ_IDLE, sn1, 5, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && in_order(e, seq, 6) && strstr(e, "osk New folder [New folder]") &&
+                  strstr(lg2, "card: New folder or rename\n") && strstr(lg2, "card:   New folder in microSD\n") &&
+                  strstr(lg2, "card:   Rename Big\n") && strstr(lg2, "card: [Y New folder] [X Rename] [B Cancel]") &&
+                  strstr(lg2, "created sdmc:/Photos 2026") && access("sdmc:/Photos 2026", F_OK) == 0,
+              "mkdirnamed: Y, Y, typed name:\n%s\n%.3000s", e, lg2);
+        // the suggestion moves on when "New folder" is taken
+        mkdir("sdmc:/New folder", 0755);
+        g_osk_text = NULL;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdirsuggest", INJ_IDLE, sn1, 5, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(e, "osk New folder [New folder (2)]") && access("sdmc:/New folder (2)", F_OK) == 0,
+              "mkdirsuggest: the next free name:\n%s\n%.3000s", e, lg2);
+        // a name that is already there, and one FAT can't hold: an error card, nothing made
+        static const u64 sn2[] = {HidNpadButton_Y, 0, HidNpadButton_A, 0, HidNpadButton_A, 0, 0};
+        g_osk_text = "Photos 2026";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdirexists", INJ_IDLE, sn2, 7, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "new folder refused: Photos 2026 already exists as a folder") &&
+                  strstr(lg2, "card: Can't make that folder\n") &&
+                  strstr(lg2, "card:   Something with that name is already in this folder.\n"),
+              "mkdirexists:\n%s\n%.3000s", e, lg2);
+        g_osk_text = "a:b";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdirbadname", INJ_IDLE, sn2, 7, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "new folder refused: \"a:b\": name not valid") &&
+                  strstr(lg2, "card:   Names can't use") && access("sdmc:/a:b", F_OK) != 0,
+              "mkdirbadname:\n%s\n%.3000s", e, lg2);
+        g_osk_text = "x.ucpart";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdirpart", INJ_IDLE, sn2, 7, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "new folder refused: \"x.ucpart\": name not valid") && access("sdmc:/x.ucpart", F_OK) != 0,
+              "mkdirpart: a .ucpart name is refused:\n%s\n%.3000s", e, lg2);
+        // the keyboard closed: nothing made; the keyboard can't open: the suggested name, as before 5.4.0
+        g_osk = OSK_CANCELLED;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdircancel", INJ_IDLE, sn1, 5, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "new folder: keyboard closed, nothing made") && access("sdmc:/New folder (3)", F_OK) != 0 &&
+                  !strstr(lg2, "created "), "mkdircancel:\n%s\n%.3000s", e, lg2);
+        g_osk = OSK_UNAVAILABLE;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("mkdirnokbd", INJ_IDLE, sn1, 5, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "new folder: keyboard unavailable (rc=0x00002a7c)") &&
+                  strstr(lg2, "created sdmc:/New folder (3)") && access("sdmc:/New folder (3)", F_OK) == 0,
+              "mkdirnokbd: the fallback name:\n%s\n%.3000s", e, lg2);
+        g_osk = OSK_OK, g_osk_text = NULL;
+        rmdir("sdmc:/New folder"), rmdir("sdmc:/New folder (2)"), rmdir("sdmc:/New folder (3)");
+        printf("ui mkdirnamed: Y opens \"New folder or rename\", Y again types a name (\"New folder\", then \"New folder (2)\" "
+               "suggested); an existing name, \"a:b\" and \"x.ucpart\" are refused on an error card; keyboard closed = nothing; "
+               "no keyboard = the suggested name\n");
+    }
+    {
+        // rename Big -> "Big 2" and back, both from the card's X; then onto "Photos 2026" (taken) and to "a?b" (refused)
+        static const u64 sr[] = {HidNpadButton_Y, 0, HidNpadButton_AnyLeft, 0, HidNpadButton_A, 0, HidNpadButton_A, 0, 0};
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        g_osk_text = "Big 2";
+        rc = run("rename", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && in_order(e, seq, 6) && strstr(e, "osk Rename [Big]") && strstr(lg2, "renamed sdmc:/Big -> sdmc:/Big 2") &&
+                  access("sdmc:/Big 2/big.bin", F_OK) == 0 && access("sdmc:/Big", F_OK) != 0,
+              "rename: Big -> Big 2:\n%s\n%.3000s", e, lg2);
+        // "Big 2" sorts after "Big"'s place: the pane still opens on row 0 ("Big 2")
+        g_osk_text = "big";    // back, in another letter case: not refused as "already there"
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renamecase", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "renamed sdmc:/Big 2 -> sdmc:/big") && access("sdmc:/big/big.bin", F_OK) == 0,
+              "renamecase:\n%s\n%.3000s", e, lg2);
+        g_osk_text = "Big";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renameback", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "renamed sdmc:/big -> sdmc:/Big") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "renameback:\n%s\n%.3000s", e, lg2);
+        g_osk_text = "Photos 2026";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renameexists", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "rename refused: Photos 2026 already exists as a folder") &&
+                  strstr(lg2, "card: Can't rename that\n") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "renameexists:\n%s\n%.3000s", e, lg2);
+        g_osk_text = "a?b";
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renamebad", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "rename refused: \"a?b\": name not valid") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "renamebad:\n%s\n%.3000s", e, lg2);
+        // the keyboard closed: nothing renamed; no keyboard: a card says so, nothing renamed
+        g_osk = OSK_CANCELLED;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renamecancel", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "rename: keyboard closed, nothing renamed") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "renamecancel:\n%s\n%.3000s", e, lg2);
+        g_osk = OSK_UNAVAILABLE;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renamenokbd", INJ_IDLE, sr, 9, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "rename: keyboard unavailable (rc=0x00002a7c)") &&
+                  strstr(lg2, "card: The keyboard didn't open\n") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "renamenokbd:\n%s\n%.3000s", e, lg2);
+        g_osk = OSK_OK;
+        // "switch" holds USB Tool's own folder: no Rename on the card, X does nothing there
+        static const u64 sp[] = {HidNpadButton_AnyDown, 0, HidNpadButton_AnyDown, 0, HidNpadButton_Y, 0, HidNpadButton_AnyLeft, 0, HidNpadButton_B, 0, 0};
+        g_osk_calls = 0;
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("renameprotected", INJ_IDLE, sp, 11, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "card: New folder\n") && strstr(lg2, "card: [Y New folder] [B Cancel]") &&
+                  !strstr(lg2, "Rename switch") && !strstr(e, "osk ") && access("sdmc:/switch/usbtool", F_OK) == 0,
+              "renameprotected:\n%s\n%.3000s", e, lg2);
+        g_osk_text = NULL;
+        rmdir("sdmc:/Photos 2026");
+        printf("ui rename: Y then X renames the highlighted entry (Big -> \"Big 2\" -> \"big\" -> \"Big\"); a taken name and "
+               "\"a?b\" are refused; keyboard closed / missing = nothing renamed; \"switch\" (holds USB Tool) gets no Rename\n");
+    }
+    // 5.4.0: move within a drive. ZL's card: hold A = to the other pane, Y = another folder on this drive; then browse,
+    // ZL = the put card. SD root: Big (holds big.bin), Dest, switch.
+    {
+        mkdir("sdmc:/Dest", 0755);
+        const u64 ZL = HidNpadButton_ZL, D = HidNpadButton_AnyDown, U = HidNpadButton_AnyUp;
+        // ZL, Y = pick a folder; Down, A = open Dest; ZL = the put card; ZL = put here
+        // (5.4.0 cards: the D-pad moves the highlight, A presses it)
+        const u64 LF = HidNpadButton_AnyLeft, A = HidNpadButton_A;
+        static u64 sm[15];
+        const u64 sm0[] = {ZL, 0, LF, 0, A, 0, D, 0, A, 0, ZL, 0, A, 0, 0};
+        memcpy(sm, sm0, sizeof(sm0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("movein", INJ_IDLE, sm, 15, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && in_order(e, seq, 6) && strstr(lg2, "card: Move Big to USB?\n") &&
+                  strstr(lg2, "card: [A Move] [Y Another microSD folder] [B Back]") &&
+                  strstr(lg2, "move within the drive: 1 item(s) picked, first sdmc:/Big") && !strstr(lg2, "move cancelled") &&
+                  strstr(lg2, "card: Moving Big\n") && strstr(lg2, "card:   Into microSD") &&
+                  strstr(lg2, "card: [ZL Put here] [Y Stop moving] [B Back]") &&
+                  strstr(lg2, "move within the drive: 1 item(s) -> sdmc:/Dest") && access("sdmc:/Dest/Big/big.bin", F_OK) == 0 &&
+                  access("sdmc:/Big", F_OK) != 0 && access("ums0:/Big", F_OK) != 0,
+              "movein: Big -> Dest:\n%s\n%.4000s", e, lg2);
+        rename("sdmc:/Dest/Big", "sdmc:/Big");
+        // put into the folder it is already in: refused on a card, still moving; then ZL, Y = stop moving
+        static u64 ss[19];
+        const u64 ss0[] = {ZL, 0, LF, 0, A, 0, ZL, 0, A, 0, A, 0, ZL, 0, LF, 0, A, 0, 0};
+        memcpy(ss, ss0, sizeof(ss0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("movesame", INJ_IDLE, ss, 19, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        const char* r1 = strstr(lg2, "card: Can't move that here\n");
+        const char* r2 = r1 ? strstr(r1, "card: Moving Big\n") : NULL;
+        CHECK(rc == 0 && strstr(lg2, "0 of 1 moved, then: Big is already in that folder") && r1 && r2 &&
+                  strstr(lg2, "move within the drive: stopped (Stop moving), nothing moved") && access("sdmc:/Big/big.bin", F_OK) == 0,
+              "movesame: same folder refused, then stopped:\n%s\n%.4000s", e, lg2);
+        // into itself: ZL, Y on Big, A = open Big, ZL, ZL
+        static u64 si[15];
+        const u64 si0[] = {ZL, 0, LF, 0, A, 0, A, 0, ZL, 0, A, 0, A, 0, 0};
+        memcpy(si, si0, sizeof(si0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("moveinto", INJ_IDLE, si, 15, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "can't go inside itself") && strstr(lg2, "card: Can't move that here\n") &&
+                  access("sdmc:/Big/big.bin", F_OK) == 0, "moveinto:\n%s\n%.4000s", e, lg2);
+        // the other drive while moving: the put card has no Put here; B = back, still moving
+        static u64 so[13];
+        const u64 so0[] = {ZL, 0, LF, 0, A, 0, HidNpadButton_AnyRight, 0, ZL, 0, HidNpadButton_B, 0, 0};
+        memcpy(so, so0, sizeof(so0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("moveother", INJ_IDLE, so, 13, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "card:   Big is on the microSD. Open a folder there to put it.") &&
+                  strstr(lg2, "card: [Y Stop moving] [B Back]") && !strstr(lg2, "move within the drive: 1 item(s) ->") && access("ums0:/Big", F_OK) != 0 &&
+                  access("sdmc:/Big/big.bin", F_OK) == 0, "moveother:\n%s\n%.4000s", e, lg2);
+        // two selected items (ZR on the folder Big and on the file note.txt): rows Big, Dest, switch, note.txt
+        FILE* f = fopen("sdmc:/note.txt", "wb");
+        if (f) fputs("hi", f), fclose(f);
+        static u64 sk[27];
+        const u64 sk0[] = {HidNpadButton_ZR, 0, D, 0, D, 0, D, 0, HidNpadButton_ZR, 0, ZL, 0, LF, 0, A, 0, U, 0, U, 0,
+                           A, 0, ZL, 0, A, 0, 0};
+        memcpy(sk, sk0, sizeof(sk0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("movemarked", INJ_IDLE, sk, 27, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "card: Move 2 items to USB?\n") && strstr(lg2, "card: Moving 2 items\n") &&
+                  strstr(lg2, "move within the drive: 2 item(s) -> sdmc:/Dest") && access("sdmc:/Dest/Big/big.bin", F_OK) == 0 &&
+                  access("sdmc:/Dest/note.txt", F_OK) == 0 && access("sdmc:/note.txt", F_OK) != 0,
+              "movemarked: Big + note.txt -> Dest:\n%s\n%.4000s", e, lg2);
+        rename("sdmc:/Dest/Big", "sdmc:/Big"), unlink("sdmc:/Dest/note.txt");
+        // no USB drive: ZL's card offers only another folder on the microSD
+        g_mounted = 0, g_mounts = 0;
+        static u64 sy[13];
+        const u64 sy0[] = {ZL, 0, A, 0, D, 0, A, 0, ZL, 0, A, 0, 0};    // the card offers only "Pick another folder"
+        memcpy(sy, sy0, sizeof(sy0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("moveonly", INJ_IDLE, sy, 13, e, sizeof(e));
+        g_mounted = 1, g_mounts = 1;
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && strstr(lg2, "card: Move Big?\n") && strstr(lg2, "card:   No USB drive to move it to.") &&
+                  strstr(lg2, "card: [Y Pick another folder] [B Cancel]") &&
+                  strstr(lg2, "move within the drive: 1 item(s) -> sdmc:/Dest") && access("sdmc:/Dest/Big/big.bin", F_OK) == 0,
+              "moveonly: no drive, moved within the SD:\n%s\n%.4000s", e, lg2);
+        rename("sdmc:/Dest/Big", "sdmc:/Big"), rmdir("sdmc:/Dest");
+        // "switch" holds USB Tool: ZL's card has no "Another microSD folder"
+        static u64 sw[7];
+        const u64 sw0[] = {D, 0, ZL, 0, HidNpadButton_B, 0, 0};
+        memcpy(sw, sw0, sizeof(sw0));
+        unlink("sdmc:/switch/usbtool/usbtool.log");
+        rc = run("moveprotected", INJ_IDLE, sw, 7, e, sizeof(e));
+        read_log(lg2, sizeof(lg2));
+        CHECK(rc == 0 && !strstr(lg2, "Another microSD folder") && !strstr(lg2, "item(s) picked"),
+              "moveprotected:\n%s\n%.4000s", e, lg2);
+        printf("ui move: ZL, Left, A (\"Another microSD folder\") picks Big; open Dest, ZL, A puts it there (a rename); same folder and "
+               "into itself refused (still moving), Stop moving stops; on the other drive the put card has no Put here; a folder and a file (ZR) move "
+               "together; no drive: only another folder offered; \"switch\" not offered\n");
     }
     // nofb (5.0.1): no picture: X + A, ZL + A and - + Y are refused (their cards could not be seen); nothing changes
     {
@@ -616,25 +860,26 @@ int main(int argc, char** argv) {
         rmdir("ums0:/Big");
         rc = run("nofb", INJ_IDLE, sf, 8, e, sizeof(e));
         g_nofb = 0;
-        rmdir("sdmc:/New folder");    // the Y after the refused delete is the main loop's "new folder" (still allowed)
         read_log(lg2, sizeof(lg2));
         CHECK(rc == 0 && in_order(e, seq, 6) && strstr(lg2, "display: framebuffer 1280x720 RGB565 rc=0x00001234 (no picture)") &&
                   strstr(lg2, "copy refused: no picture (framebuffer rc=0x00001234)") &&
                   strstr(lg2, "move refused: no picture (framebuffer rc=0x00001234)") &&
                   strstr(lg2, "delete refused: no picture (framebuffer rc=0x00001234)") && !strstr(lg2, "card: ") &&
+                  strstr(lg2, "new folder / rename refused: no picture (framebuffer rc=0x00001234)") &&
                   access("sdmc:/Big/big.bin", F_OK) == 0 && access("ums0:/Big", F_OK) != 0,
               "nofb: copy, move and delete refused without a picture:\n%s\n%.3000s", e, lg2);
-        printf("ui nofb: framebufferCreate failed: X + A, ZL + A, - + Y all refused (\"no picture\"), no card, nothing changed\n");
+        printf("ui nofb: framebufferCreate failed: X + A, ZL + A, - + Y and (5.4.0) the Y card all refused (\"no picture\"), no card, nothing changed\n");
     }
-    // deletey: - then Y (the last case: it deletes sdmc:/Big)
+    // deletey: -, Right (the highlight from "Keep it" to Delete), A held (the last case: it deletes sdmc:/Big)
     {
-        static const u64 sy[] = {HidNpadButton_Minus, 0, HOLD(HidNpadButton_Y), ADV(2100), RELEASE(HidNpadButton_Y), 0};
+        static const u64 sy[] = {HidNpadButton_Minus, 0, HidNpadButton_AnyRight, 0, HOLD(HidNpadButton_A), ADV(2100),
+                                 RELEASE(HidNpadButton_A), 0};
         unlink("sdmc:/switch/usbtool/usbtool.log");
-        rc = run("deletey", INJ_IDLE, sy, 6, e, sizeof(e));
+        rc = run("deletey", INJ_IDLE, sy, 8, e, sizeof(e));
         read_log(lg2, sizeof(lg2));
         CHECK(rc == 0 && in_order(e, seq, 6) && access("sdmc:/Big", F_OK) != 0 && strstr(lg2, "deleted 1 files and 1 folders"),
-              "deletey: Y deletes:\n%s\n%.2000s", e, lg2);
-        printf("ui deletey: - then Y: sdmc:/Big deleted (1 file, 1 folder)\n");
+              "deletey: Right, A held deletes:\n%s\n%.2000s", e, lg2);
+        printf("ui deletey: -, Right to Delete, A held 2 s: sdmc:/Big deleted (1 file, 1 folder)\n");
         mkdir("sdmc:/Big", 0755);
         big_file();
     }
@@ -723,15 +968,15 @@ int main(int argc, char** argv) {
               "prehold: a button held before the card never confirms:\n%s\n%.2000s", e, lg2);
         printf("ui prehold: A held from before the card (it opened the folder), 3 s more: ring 0, nothing copied\n");
     }
-    {    // wrongbutton: A held on the delete card: never deletes
-        static const u64 h5[] = {TICKSTEP(0), HidNpadButton_Minus, 0, HOLD(HidNpadButton_A), ADV(2500), PROBE_RING,
-                                 RELEASE(HidNpadButton_A), 0, 0};
+    {    // wrongbutton (5.4.0): Delete highlighted, then Y (the old key) held 2.5 s: never deletes; B leaves
+        static const u64 h5[] = {TICKSTEP(0), HidNpadButton_Minus, 0, HidNpadButton_AnyRight, 0, HOLD(HidNpadButton_Y),
+                                 ADV(2500), PROBE_RING, RELEASE(HidNpadButton_Y), 0, HidNpadButton_B, 0};
         unlink("sdmc:/switch/usbtool/usbtool.log");
-        rc = run("wrongbutton", INJ_IDLE, h5, 9, e, sizeof(e));
+        rc = run("wrongbutton", INJ_IDLE, h5, 12, e, sizeof(e));
         read_log(lg2, sizeof(lg2));
         CHECK(rc == 0 && in_order(e, qseq, 5) && strstr(e, "ring 0.000") && access("sdmc:/Big/big.bin", F_OK) == 0 &&
-                  strstr(lg2, "delete cancelled"), "wrongbutton: A held on the delete card:\n%s\n%.2000s", e, lg2);
-        printf("ui wrongbutton: A held 2.5 s on the delete card: ring 0, nothing deleted (only Y)\n");
+                  strstr(lg2, "delete cancelled"), "wrongbutton: Y held on the delete card:\n%s\n%.2000s", e, lg2);
+        printf("ui wrongbutton: Delete highlighted, Y held 2.5 s: ring 0, nothing deleted (only a held A)\n");
     }
     {    // touchslide: a finger on Delete for 1 s (ring 0.5), slides off (ring runs back), back on: disarmed until lifted
         static const u64 h6[] = {TICKSTEP(0), HidNpadButton_Minus, 0, T_CARD(HidNpadButton_Y), ADV(1000), PROBE_RING,
@@ -978,11 +1223,17 @@ static int preview(const char* work, const char* out) {
         int n;
     } runs[] = {
         {"main", 1, 0, 0, {HidNpadButton_AnyRight, D, HidNpadButton_A, D, HidNpadButton_AnyLeft, D, HidNpadButton_ZR, D, D,
-                           HidNpadButton_ZR, D, D, 0, 0, SHOT(0)}, 15},
+                           D, D, D, D, HidNpadButton_ZR, D, 0, 0, SHOT(0)}, 18},
         {"usb-empty", 0, 0, 0, {0, 0, 0, SHOT(1)}, 4},
         {"copy", 1, 0, 0, {D, HidNpadButton_ZR, D, D, HidNpadButton_ZR, D, D, HidNpadButton_ZR, U, HidNpadButton_X, 0, 0, SHOT(2), HidNpadButton_B}, 14},
         {"nosync", 1, 0, 1, {D, D, D, D, D, D, HidNpadButton_ZL, 0, 0, SHOT(3), HidNpadButton_B}, 11},
         {"delete", 1, 0, 0, {HidNpadButton_Minus, 0, 0, SHOT(4), HidNpadButton_B}, 5},
+        // 5.4.0: Y on "Photos": the new folder / rename card
+        {"namemenu", 1, 0, 0, {D, D, D, D, HidNpadButton_Y, 0, 0, SHOT(18), HidNpadButton_B}, 9},
+        // 5.4.0: ZL on Photos (the move card, with "Another microSD folder"), Y, browse to Movies, ZL (the put card)
+        {"moving", 1, 0, 0, {D, D, D, D, HidNpadButton_ZL, 0, 0, SHOT(21), HidNpadButton_AnyLeft, 0, HidNpadButton_A, 0, U, U, U,
+                             HidNpadButton_A, 0, 0, SHOT(19), HidNpadButton_ZL, 0, 0, SHOT(20), HidNpadButton_AnyLeft, 0,
+                             HidNpadButton_A, 0}, 27},
         {"error", 1, 0, 0, {D, D, D, HidNpadButton_Minus, 0, 0, SHOT(7), HidNpadButton_A}, 8},
         {"hotswap", 0, 3, 0, {0, 0, 0, 0, 0, 0, SHOT(6)}, 7},
         {"progress", 1, 0, 0, {D, D, D, D, D, D, HidNpadButton_X, 0, HOLD(HidNpadButton_A), ADV(2100), RELEASE(HidNpadButton_A)}, 11},
@@ -995,11 +1246,12 @@ static int preview(const char* work, const char* out) {
                                SHOT_STOP(16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                HidNpadButton_B, 0}, 38},
         // the main view with a folder and files selected (the footer strip "selected")
-        {"main-selected", 1, 0, 0, {D, HidNpadButton_ZR, D, D, HidNpadButton_ZR, D, D, HidNpadButton_ZR, U, 0, 0, SHOT(17)}, 12},
+        {"main-selected", 1, 0, 0, {D, HidNpadButton_ZR, D, D, D, D, D, D, HidNpadButton_ZR, D, HidNpadButton_ZR, 0, 0,
+                                    SHOT(17)}, 14},
         // last: it deletes Backups
-        {"holddelete", 1, 0, 0, {TICKSTEP(0), HidNpadButton_Minus, 0, HOLD(HidNpadButton_Y), ADV(500), SHOT(12), ADV(1000), SHOT(13),
-                                 RELEASE(HidNpadButton_Y), ADV(120), SHOT(14), HOLD(HidNpadButton_Y), SHOT_CUE(15), ADV(2000),
-                                 RELEASE(HidNpadButton_Y), 0}, 16},
+        {"holddelete", 1, 0, 0, {TICKSTEP(0), HidNpadButton_Minus, 0, HidNpadButton_AnyRight, 0, HOLD(HidNpadButton_A), ADV(500),
+                                 SHOT(12), ADV(1000), SHOT(13), RELEASE(HidNpadButton_A), ADV(120), SHOT(14), HOLD(HidNpadButton_A),
+                                 SHOT_CUE(15), ADV(2000), RELEASE(HidNpadButton_A), 0}, 18},
     };
     for (size_t r = 0; r < sizeof(runs) / sizeof(runs[0]); r++) {
         int n = runs[r].n;

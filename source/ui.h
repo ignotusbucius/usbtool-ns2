@@ -50,7 +50,7 @@ typedef struct {
     int dim;                       // footer: shown dimmed, does nothing here
 } UiButton;
 
-enum { UI_G_A, UI_G_B, UI_G_X, UI_G_Y, UI_G_L, UI_G_R, UI_G_ZL, UI_G_ZR, UI_G_PLUS, UI_G_MINUS, UI_G_DPAD_LR };
+enum { UI_G_A, UI_G_B, UI_G_X, UI_G_Y, UI_G_L, UI_G_R, UI_G_ZL, UI_G_ZR, UI_G_PLUS, UI_G_MINUS, UI_G_DPAD_LR, UI_G_NONE };
 enum { UI_TOAST_INFO, UI_TOAST_OK, UI_TOAST_USB_IN, UI_TOAST_USB_OUT, UI_TOAST_WARN };
 
 #define UI_MAX_FOOT 10
@@ -76,10 +76,11 @@ typedef struct {
     const char* line[UI_CARD_LINES];
     int nline;
     const char* callout;           // a highlighted note (warning colour), or NULL
-    UiButton btn[3];               // btn[0] = the primary action (rightmost)
+    UiButton btn[4];               // btn[0] = the primary action (rightmost); 5.4.0: up to four
+    int focus;                     // 5.4.0: the highlighted button (D-pad left / right moves it, A presses it)
     int nbtn;
     const char* hint;              // small text left of the buttons, or NULL
-    int hold;                      // 5.3.0: btn[0] must be held (HOLD_NS); the ring shows how far
+    int hold;                      // 5.3.0: btn[0] must be held (HOLD_NS); the ring shows how far (5.4.0: A, on btn[0])
     float ring;                    // 0..1: the ring around btn[0]'s glyph
     int cue;                       // the hold completed: the completion frame
 } UiCard;

@@ -6,7 +6,9 @@
 // sdmc:/Nintendo, sdmc:/kaihen and sdmc:/switch/usbcopy are refused. Log: sdmc:/switch/usbcopy/usbcopy.log.
 // Pad: Up/Down cursor, L/R page, Left/Right pick the SD / USB pane, A open folder / mark file, ZR mark, B parent folder,
 // X copy to the other pane, ZL move to the other pane (copy + verify, then the source is deleted; confirm with A),
-// Y new folder, - delete (confirm with Y), + exit (flush + unmount).
+// Y new folder / rename / move within the drive (5.4.0: a small card; names on the system keyboard; a move is cut and
+// put: pick the items, open the target folder, Y again), - delete (confirm with Y), + exit (flush +
+// unmount).
 // Hot-swap (v4): the USB drive may be unplugged and plugged in again while the app runs (usbfs2_poll once a second,
 // between jobs; at most 32 drives per run): "USB drive removed" / "USB drive connected: <name>".
 // 5.3.0: confirm cards answer only to a HELD action button (HOLD_NS, a ring around its glyph; a press that began before
@@ -40,11 +42,12 @@
 #include "sha256.h"
 #include "shatest.h"
 #include "ui.h"
+#include "osk.h"
 #ifdef USBFS2_STAGE_TIMING
 #include "usbfs2_timing.h"
 #endif
 
-#define APP_VERSION "5.3.7"
+#define APP_VERSION "5.4.0"
 #define LOG_DIR0 "sdmc:/switch"
 #define LOG_DIR "sdmc:/switch/usbtool"
 #if defined(USB_WRITE_TIMING_CONTROL)
@@ -70,6 +73,10 @@ static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; 
 static FILE* g_log;
 static char g_status[MSG_LEN];    // the status line (say())
 static char g_toast[160];
+// 5.4.0: items picked for a move within one drive (cut), until they are put into a folder or the move is stopped.
+static char (*g_cut)[PATH_LIMIT];
+static int g_ncut, g_cut_root;
+static char g_cut_msg[PATH_LIMIT + 96];
 static int g_toast_kind;
 static u64 g_toast_until;
 
@@ -414,15 +421,16 @@ static void footer_view(UiMain* m) {
     const int src = cur && !(p->usb && p->vlist);
     m->nfoot = 0;
 #define FOOT(b, l, g, w, on) (m->foot[m->nfoot++] = (UiButton){(b), (l), (g), (w), !(on)})
-    FOOT(HidNpadButton_A, !cur || p->vlist || cur->is_dir ? "Open" : cur->marked ? "Unselect" : "Select", UI_G_A, "Unselect", cur != NULL);
+    FOOT(HidNpadButton_A, "Open", UI_G_A, "Open", cur && (p->vlist || cur->is_dir));    // 5.4.0: A only opens
     FOOT(HidNpadButton_B, "Back", UI_G_B, "Back",
          !(p->usb && p->vlist) && (!path_is_root(p->path) || (p->usb && usb_volumes() > 1)) && (!p->usb || usb_volumes() > 0));
     FOOT(HidNpadButton_X, "Copy", UI_G_X, NULL, src && !g_sha_bad && pane_writable(t));
-    FOOT(HidNpadButton_ZL, "Move", UI_G_ZL, NULL,
-         src && !g_sha_bad && pane_writable(t) && !(p->usb && g_usb_error));
-    FOOT(HidNpadButton_Y, "New folder", UI_G_Y, "New folder", pane_writable(p));
+    if (g_ncut) FOOT(HidNpadButton_ZL, "Put here", UI_G_ZL, NULL, pane_writable(p));
+    else FOOT(HidNpadButton_ZL, "Move", UI_G_ZL, NULL, src && !(p->usb && g_usb_error));
+    FOOT(HidNpadButton_Y, "New / Rename", UI_G_Y, "New / Rename", pane_writable(p));
     FOOT(HidNpadButton_Minus, "Delete", UI_G_MINUS, "Delete", src && !(p->usb && g_usb_error));
-    FOOT(HidNpadButton_ZR, "Mark / unmark", UI_G_ZR, NULL, src);
+    // 5.4.0: ZR selects files and folders (A only opens)
+    FOOT(HidNpadButton_ZR, cur && cur->marked ? "Unselect" : "Select", UI_G_ZR, "Unselect", src);
 #undef FOOT
     m->left[0] = (UiButton){HidNpadButton_Plus, "Exit", UI_G_PLUS, "Exit", 0};
     m->left[1] = (UiButton){0, "Switch pane", UI_G_DPAD_LR, "Switch pane", 0};
@@ -434,7 +442,7 @@ static void main_view(UiMain* m) {
     pane_view(0, &m->pane[0]);
     pane_view(1, &m->pane[1]);
     m->version = APP_VERSION;
-    m->status = g_status;
+    m->status = g_ncut ? g_cut_msg : g_status;
     m->usb_error = g_usb_error;
     m->sha_bad = g_sha_bad;
     footer_view(m);
@@ -511,11 +519,17 @@ static void card_frame(const UiCard* k) {
 // ring back; pressing again goes on from where the ring is. Every other button does nothing here.
 static u64 ask(PadState* pad, const UiCard* card) {
     {
-        show_card(card);
+        // 5.4.0: D-pad left / right moves the highlight, A presses the highlighted button, B (or a tap outside) backs
+        // out; nothing else answers. A tap on a button presses it. On a hold card, btn[0] (the action) answers only
+        // after A is held HOLD_NS while it is highlighted (or a finger holds it); the hold must begin after the card
+        // opened. The answer is the button's bit (its name; btn[0] of a hold card is returned only from the hold).
         UiCard k = *card;
-        const u64 hb = card->hold ? card->btn[0].bit : 0;    // the button to hold (0: any button answers)
-        if (hb) padUpdate(pad);    // 5.3.1: fresh pad state, so A/Y pressed while the plan ran ("Sizing up...") counts as pre-held
-        int armed = !(padGetButtons(pad) & hb);
+        int fo = k.focus >= 0 && k.focus < k.nbtn ? k.focus : 0;
+        k.focus = fo;
+        show_card(&k);
+        const u64 hb = card->hold ? card->btn[0].bit : 0;    // the action to hold (0: no hold on this card)
+        padUpdate(pad);    // 5.3.1: fresh pad state, so A pressed while the plan ran ("Sizing up...") counts as pre-held
+        int armed = !(padGetButtons(pad) & HidNpadButton_A);
         int toff = 0;
         double f = 0, f0 = 0;    // the ring (0..1), and where it was when the hold / the retreat began
         u64 hold_at = 0, back_at = 0;
@@ -523,21 +537,33 @@ static u64 ask(PadState* pad, const UiCard* card) {
         touch_begin(&tt);
         while (loop_ok()) {
             padUpdate(pad);
-            u64 b = padGetButtonsDown(pad);
+            const u64 b = padGetButtonsDown(pad);
             int tx = 0, ty = 0;
             if (touch_tap(&tt, &tx, &ty) && !b) {
                 const u64 h = ui_hit_card(tx, ty);
-                b = h == UINT64_MAX ? (u64)HidNpadButton_B : h;
+                if (h == UINT64_MAX) return HidNpadButton_B;    // a tap outside the card: back
+                if (h && h != hb) return h;                     // a tapped button (the action of a hold card is held)
             }
-            if (!hb && b) return b;    // an instant card: any button answers
-            if (hb && (b & HidNpadButton_B)) return HidNpadButton_B;    // B, Back or a tap outside: at once
+            if (b & HidNpadButton_B) return HidNpadButton_B;    // B: back, at once
+            const int nf = (b & HidNpadButton_AnyLeft) ? fo + 1 : (b & HidNpadButton_AnyRight) ? fo - 1 : fo;
+            if (nf != fo && nf >= 0 && nf < k.nbtn) {    // btn[0] is rightmost: left = the next index
+                fo = k.focus = nf;
+                hold_at = 0, f = 0, k.ring = 0;
+                card_frame(&k);
+            }
+            const int at_hold = hb && fo == 0;
+            if (!at_hold && (b & HidNpadButton_A)) {
+                if (k.nbtn == 0) return HidNpadButton_A;
+                if (k.btn[fo].bit != hb) return k.btn[fo].bit;
+            }
             if (hb) {
                 const u64 held = padGetButtons(pad);
-                if (!(held & hb)) armed = 1;
+                if (!(held & HidNpadButton_A)) armed = 1;
                 if (!tt.down) toff = 0;
                 const int finger = tt.down && tt.armed && !toff && ui_hit_card(tt.x, tt.y) == hb;
                 if (tt.down && tt.armed && !finger) toff = 1;
-                const int pressing = (armed && (held & hb)) || finger;
+                if (finger && fo != 0) fo = k.focus = 0;    // a finger on the action: the highlight goes there (its ring)
+                const int pressing = (at_hold && armed && (held & HidNpadButton_A)) || finger;
                 const u64 now = armGetSystemTick();
                 if (pressing && !hold_at) hold_at = now, f0 = f;
                 if (!pressing && hold_at) hold_at = 0, back_at = now, f0 = f;
@@ -548,7 +574,7 @@ static u64 ask(PadState* pad, const UiCard* card) {
                     f = u >= 1 ? 0 : f0 * (1 - u * u * (3 - 2 * u));
                 }
                 if (f >= 1) {    // the hold completed: the ring closes, a check on the glyph, then the action
-                    k.ring = 1, k.cue = 1;
+                    k.focus = 0, k.ring = 1, k.cue = 1;
                     card_frame(&k);
                     svcSleepThread(150000000);
                     return hb;
@@ -568,6 +594,12 @@ static const char* plain(const char* e) {
         const char* key;
         const char* say;
     } k[] = {
+        {"\": name not valid", "Names can't use \" * / : < > ? \\ | or end in a space or a dot."},
+        {"already exists as", "Something with that name is already in this folder."},
+        {"half-finished copy", "That's a half-finished copy. Delete it instead."},
+        {"on another drive", "That's on the other drive."},
+        {"another selected item", "Two of the items have the same name."},
+        {"is not usable", "The drive failed. Unplug it and plug it back in."},
         {"not enough free space", "Not enough room there. Free some space or pick fewer items."},
         {"too large for the destination", "A file is over 4 GB, too big for FAT32. Use an exFAT drive."},
         {"name not valid on FAT/exFAT", "A name uses characters FAT and exFAT can't store. Rename it first."},
@@ -715,6 +747,12 @@ static void check_drive(void) {
 
 static char (*g_srcbuf)[PATH_LIMIT];
 
+static void cut_clear(const char* why) {
+    if (!g_ncut) return;
+    note("move within the drive: stopped (%s), nothing moved", why);
+    g_ncut = 0;
+}
+
 // usbfs2_poll() reported a change: a drive was removed (or failed and was released), or a new one was connected.
 static void usb_changed(void) {
     Usbfs2Drive d;
@@ -743,6 +781,7 @@ static void usb_changed(void) {
     u->vlist = 0;
     for (int i = 0; i < u->n; i++) u->e[i].marked = 0;
     pane_reload(u, 0);
+    if (g_ncut && g_cut_root != ROOT_SD) cut_clear("the USB drive changed");
 }
 
 #ifdef USBFS2_STAGE_TIMING
@@ -762,6 +801,38 @@ static void log_usb_write_timing(const Usbfs2TimingSnapshot* m, uint64_t file_by
 #endif
 
 // X (copy) and ZL (move: copy + verify, then each source file deleted; emptied source folders removed).
+static void do_cut(void);
+
+// 5.4.0: a move can also go to another folder on the same drive (picked by browsing, then ZL): when every item may
+// be moved (path_deletable) and the drive is fine.
+static int can_pick_here(const Pane* s) {
+    if ((s->usb && (s->vlist || g_usb_error)) || s->sel >= s->n) return 0;
+    char cp[PATH_LIMIT];
+    int nmark = 0;
+    for (int i = 0; i < s->n; i++)
+        if (s->e[i].marked) {
+            nmark++;
+            if (path_join(cp, sizeof(cp), s->path, s->e[i].name) || !path_deletable(cp)) return 0;
+        }
+    return nmark || (!path_join(cp, sizeof(cp), s->path, s->e[s->sel].name) && path_deletable(cp));
+}
+
+// 5.4.0: the move can't go to the other side (why), but it can go to another folder here: offer only that.
+static void move_here_only(PadState* pad, const Pane* s, const char* why) {
+    char ct[NAME_LIMIT + 32], b1[96];
+    int nmark = 0;
+    for (int i = 0; i < s->n; i++) nmark += s->e[i].marked;
+    if (nmark > 1) snprintf(ct, sizeof(ct), "Move %d items?", nmark);
+    else snprintf(ct, sizeof(ct), "Move %s?", nmark ? "the selected item" : s->e[s->sel].name);
+    snprintf(b1, sizeof(b1), "You can still put it in another folder on %s.", s->usb ? "the USB drive" : "the microSD");
+    UiCard k = {.kind = UI_CARD_INFO, .title = ct};
+    k.line[k.nline++] = why, k.line[k.nline++] = b1;
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_Y, "Pick another folder", UI_G_Y, NULL, 0};
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_B, "Cancel", UI_G_B, NULL, 0};
+    if (ask(pad, &k) & HidNpadButton_Y) do_cut();
+    else note("move cancelled");
+}
+
 static void do_transfer(PadState* pad, int move) {
     Pane* s = &g_pane[g_act];
     Pane* t = &g_pane[!g_act];
@@ -774,9 +845,20 @@ static void do_transfer(PadState* pad, int move) {
         note("%s refused: no picture (framebuffer rc=0x%08x): the confirm card could not be seen", what, g_fb_rc);
         return;
     }
+    const int here_ok = move && can_pick_here(s);    // 5.4.0: may also go to another folder on this drive
+    if (t->usb && (t->vlist || usb_volumes() <= 0) && here_ok) {
+        note("move: no USB folder open in the other pane: only a move within the drive is offered");
+        move_here_only(pad, s, usb_volumes() > 0 ? "To move it to USB, open a USB folder first." : "No USB drive to move it to.");
+        return;
+    }
     if (t->usb && (t->vlist || usb_volumes() <= 0)) {
         note("%s: open a folder of a USB volume in the other pane first", what);
         toast(UI_TOAST_INFO, "Open a USB folder first"), say("Open a USB folder first");
+        return;
+    }
+    if (t->usb && g_usb_error && here_ok) {
+        note("move: the USB drive failed earlier: only a move within the drive is offered");
+        move_here_only(pad, s, "The USB drive failed. Unplug it and plug it back in to move things there.");
         return;
     }
     if ((t->usb || (move && s->usb)) && g_usb_error) {
@@ -803,7 +885,13 @@ static void do_transfer(PadState* pad, int move) {
     }
     if (move ? move_plan(FS, src, n, t->path, &plan, err, sizeof(err)) : copy_plan(FS, src, n, t->path, &plan, err, sizeof(err))) {
         note("%s refused: %s", what, err);
-        error_card(pad, move ? "Can't move that" : "Can't copy that", err, "Nothing changed.");
+        if (here_ok) {
+            char why[PATH_LIMIT + 200];
+            snprintf(why, sizeof(why), "Can't move it to %s: %s", dest, plain(err));
+            move_here_only(pad, s, why);
+        } else {
+            error_card(pad, move ? "Can't move that" : "Can't copy that", err, "Nothing changed.");
+        }
         return;
     }
     // the 4.x confirm lines, still logged word for word
@@ -840,7 +928,7 @@ static void do_transfer(PadState* pad, int move) {
     else
         snprintf(c2, sizeof(c2), "%llu %s \xc2\xb7 %s  (%s free)", (unsigned long long)plan.files, plural(plan.files, "file", "files"),
                  sz, fr);
-    UiCard card = {.kind = move ? UI_CARD_MOVE : UI_CARD_COPY, .title = ct, .nline = 0, .nbtn = 2, .hold = 1};
+    UiCard card = {.kind = move ? UI_CARD_MOVE : UI_CARD_COPY, .title = ct, .nline = 0, .nbtn = here_ok ? 3 : 2, .hold = 1};
     card.line[card.nline++] = c1;
     card.line[card.nline++] = c2;
     if (plan.skip_files && move && !no_flush)
@@ -854,9 +942,18 @@ static void do_transfer(PadState* pad, int move) {
     }
     card.btn[0] = (UiButton){HidNpadButton_A, move ? (no_flush ? "Copy only" : "Move") : "Copy", UI_G_A, NULL, 0};
     card.btn[1] = (UiButton){HidNpadButton_B, "Back", UI_G_B, NULL, 0};
+    if (here_ok)    // 5.4.0: or to another folder on this drive (picked by browsing; a rename, no copy)
+        card.btn[1] = (UiButton){HidNpadButton_Y, s->usb ? "Another USB folder" : "Another microSD folder", UI_G_Y, NULL, 0},
+        card.btn[2] = (UiButton){HidNpadButton_B, "Back", UI_G_B, NULL, 0};
     card.hint = move && !no_flush ? "Hold A to move" : "Hold A to copy";
     say(move ? "Nothing moved" : "Nothing copied");    // what stays on the status line when the card is declined
-    if (!(ask(pad, &card) & HidNpadButton_A)) {
+    const u64 ans = ask(pad, &card);
+    if (here_ok && (ans & HidNpadButton_Y)) {
+        say("%s", "");
+        do_cut();
+        return;
+    }
+    if (!(ans & HidNpadButton_A)) {
         note("%s cancelled", what);
         return;
     }
@@ -997,7 +1094,8 @@ static void do_delete(PadState* pad) {
     card.line[0] = c1, card.line[1] = c2;
     card.btn[0] = (UiButton){HidNpadButton_Y, "Delete", UI_G_Y, NULL, 0};
     card.btn[1] = (UiButton){HidNpadButton_B, "Keep it", UI_G_B, NULL, 0};
-    card.hint = "Hold Y to delete";
+    card.focus = 1;    // 5.4.0: the highlight starts on "Keep it": move right to Delete, then hold A
+    card.hint = "Hold A to delete";
     say("Nothing deleted");    // what stays on the status line when the card is declined
     if (!(ask(pad, &card) & HidNpadButton_Y)) {
         note("delete cancelled");
@@ -1022,6 +1120,29 @@ static void do_delete(PadState* pad) {
     else say("Delete stopped"), error_card(pad, "Delete stopped", err, "Whatever wasn't deleted yet is still there.");
 }
 
+// Selects the entry called name in p and scrolls it into view.
+static void select_name(Pane* p, const char* name) {
+    for (int i = 0; i < p->n; i++)
+        if (!strcmp(p->e[i].name, name)) p->sel = i;
+    if (p->sel < p->top || p->sel >= p->top + LIST_ROWS) p->top = p->sel > LIST_ROWS / 2 ? p->sel - LIST_ROWS / 2 : 0;
+}
+
+// One log line per keyboard use: what it returned.
+static void log_osk(const char* what, int k, uint32_t krc) { note("keyboard (%s): result %d rc=0x%08x", what, k, (unsigned)krc); }
+
+// 5.4.0: the keyboard could not be shown (the log has its result).
+static void no_keyboard(PadState* pad, uint32_t krc) {
+    char l2[48];
+    snprintf(l2, sizeof(l2), "Keyboard result 0x%08x", (unsigned)krc);
+    UiCard k = {.kind = UI_CARD_ERROR, .title = "The keyboard didn't open", .nline = 2, .nbtn = 1};
+    k.line[0] = "There's no way to type a name right now. Nothing changed.";
+    k.line[1] = l2;
+    k.btn[0] = (UiButton){HidNpadButton_A, "OK", UI_G_A, NULL, 0};
+    (void)ask(pad, &k);
+}
+
+// 5.4.0: the name is typed on the system keyboard (the next free "New folder" name filled in). If the keyboard can't be
+// shown, that suggested name is used as before.
 static void do_mkdir(PadState* pad) {
     Pane* p = &g_pane[g_act];
     if ((p->usb && (p->vlist || usb_volumes() <= 0)) || (p->usb && g_usb_error)) {
@@ -1029,20 +1150,171 @@ static void do_mkdir(PadState* pad) {
         toast(UI_TOAST_INFO, "No folders here");
         return;
     }
-    char made[PATH_LIMIT], err[PATH_LIMIT + 64];
-    const int rc = make_folder(FS, p->path, made, sizeof(made), err, sizeof(err));
+    char made[PATH_LIMIT], err[PATH_LIMIT + 64], sug[32], name[1024];
+    if (folder_suggest(FS, p->path, sug, sizeof(sug))) snprintf(sug, sizeof(sug), "New folder");
+    uint32_t krc = 0;
+    const int k = osk_text("New folder", "Folder name", sug, "Create", name, sizeof(name), &krc);
+    log_osk("new folder", k, krc);
+    if (k == OSK_CANCELLED) {
+        note("new folder: keyboard closed, nothing made");
+        say("No folder made");
+        return;
+    }
+    int rc;
+    if (k == OSK_UNAVAILABLE) {
+        note("new folder: keyboard unavailable (rc=0x%08x), using the next free \"New folder\" name", (unsigned)krc);
+        rc = make_folder(FS, p->path, made, sizeof(made), err, sizeof(err));
+    } else {
+        rc = make_folder_named(FS, p->path, name, made, sizeof(made), err, sizeof(err));
+    }
     if (rc) note("new folder refused: %s", err);
     else note("created %s", made);
     check_drive();
     pane_reload(p, 1);
     if (rc) {
-        error_card(pad, "Can't make a folder", err, "Nothing changed.");
+        error_card(pad, "Can't make that folder", err, "Nothing changed.");
         return;
     }
-    for (int i = 0; i < p->n; i++)
-        if (!strcmp(p->e[i].name, path_base(made))) p->sel = i;
-    if (p->sel < p->top || p->sel >= p->top + LIST_ROWS) p->top = p->sel > LIST_ROWS / 2 ? p->sel - LIST_ROWS / 2 : 0;
+    select_name(p, path_base(made));
     toast(UI_TOAST_OK, "Created %s", path_base(made)), say("Created %s", path_base(made));
+}
+
+// 5.4.0: renames the highlighted file or folder; the new name is typed on the system keyboard.
+static void do_rename(PadState* pad) {
+    Pane* p = &g_pane[g_act];
+    if (p->sel >= p->n || (p->usb && (p->vlist || g_usb_error))) return;
+    char src[PATH_LIMIT], out[PATH_LIMIT], err[PATH_LIMIT + 128], name[1024];
+    if (path_join(src, sizeof(src), p->path, p->e[p->sel].name)) {
+        note("rename: path too long");
+        say("That path is too long");
+        return;
+    }
+    uint32_t krc = 0;
+    const int k = osk_text("Rename", p->e[p->sel].is_dir ? "Folder name" : "File name", path_base(src), "Rename", name,
+                           sizeof(name), &krc);
+    log_osk("rename", k, krc);
+    if (k == OSK_CANCELLED) {
+        note("rename: keyboard closed, nothing renamed");
+        say("Nothing renamed");
+        return;
+    }
+    if (k == OSK_UNAVAILABLE) {
+        note("rename: keyboard unavailable (rc=0x%08x)", (unsigned)krc);
+        no_keyboard(pad, krc);
+        return;
+    }
+    const int rc = rename_entry(FS, src, name, out, sizeof(out), err, sizeof(err));
+    if (rc) note("rename refused: %s", err);
+    else note("renamed %s -> %s", src, out);
+    check_drive();
+    pane_reload(p, 1);
+    if (rc) {
+        error_card(pad, "Can't rename that", err, "Nothing changed.");
+        return;
+    }
+    select_name(p, path_base(out));
+    if (!strcmp(src, out)) say("Name unchanged");
+    else toast(UI_TOAST_OK, "Renamed to %s", path_base(out)), say("Renamed to %s", path_base(out));
+}
+
+// 5.4.0: the items of the active pane picked for a move within its drive.
+static void do_cut(void) {
+    Pane* p = &g_pane[g_act];
+    const char* src[COPY_MAX_SOURCES];
+    const int n = sources(p, g_cut, src, COPY_MAX_SOURCES);
+    if (n <= 0) return;
+    g_ncut = n, g_cut_root = path_root(p->path);
+    for (int i = 0; i < p->n; i++) p->e[i].marked = 0;
+    if (n == 1) snprintf(g_cut_msg, sizeof(g_cut_msg), "Moving %s \xc2\xb7 open the folder it goes to, then ZL", path_base(g_cut[0]));
+    else snprintf(g_cut_msg, sizeof(g_cut_msg), "Moving %d items \xc2\xb7 open the folder they go to, then ZL", n);
+    note("move within the drive: %d item(s) picked, first %s", n, g_cut[0]);
+}
+
+// 5.4.0: puts the picked items into the active pane's folder (renames on the same drive).
+static void do_put(PadState* pad) {
+    Pane* p = &g_pane[g_act];
+    const char* src[COPY_MAX_SOURCES];
+    for (int i = 0; i < g_ncut; i++) src[i] = g_cut[i];
+    char err[PATH_LIMIT + 128];
+    int moved = 0;
+    const int rc = move_within(FS, src, g_ncut, p->path, &moved, err, sizeof(err));
+    const int n = g_ncut;
+    char first[NAME_LIMIT + 1];
+    snprintf(first, sizeof(first), "%s", path_base(g_cut[0]));
+    if (rc) note("move within the drive: %d of %d moved, then: %s", moved, n, err);
+    else note("move within the drive: %d item(s) -> %s", n, p->path);
+    check_drive();
+    pane_reload(p, 1);
+    if (rc && moved == 0) {    // nothing moved (e.g. the wrong folder): the items stay picked
+        error_card(pad, "Can't move that here", err, "Nothing moved. Open another folder and press ZL, or stop moving.");
+        return;
+    }
+    g_ncut = 0;
+    if (rc) {
+        char done[96];
+        snprintf(done, sizeof(done), "%d of %d moved; the rest are still where they were.", moved, n);
+        error_card(pad, "Move stopped", err, done);
+        return;
+    }
+    select_name(p, first);
+    if (n == 1) toast(UI_TOAST_OK, "Moved %s", first), say("Moved %s", first);
+    else toast(UI_TOAST_OK, "Moved %d items", n), say("Moved %d items", n);
+}
+
+// 5.4.0: Y opens a small card: Y again = a new folder here, X = rename the highlighted entry (when it may be renamed),
+// B = cancel. (Moving is ZL's.)
+static void do_name_menu(PadState* pad) {
+    Pane* p = &g_pane[g_act];
+    if (!g_fb_ok) {
+        note("new folder / rename refused: no picture (framebuffer rc=0x%08x): the card could not be seen", g_fb_rc);
+        return;
+    }
+    if (!pane_writable(p)) {
+        note("new folder / rename: no usable USB folder here");
+        toast(UI_TOAST_INFO, "No folders here");
+        return;
+    }
+    char cp[PATH_LIMIT], where[PATH_LIMIT + 64], l1[PATH_LIMIT + 80], l2[PATH_LIMIT + 80];
+    place(where, sizeof(where), p->path);
+    const int can_rename = p->sel < p->n && !path_join(cp, sizeof(cp), p->path, p->e[p->sel].name) && path_deletable(cp);
+    snprintf(l1, sizeof(l1), "New folder in %s", where);
+    UiCard k = {.kind = UI_CARD_INFO, .title = can_rename ? "New folder or rename" : "New folder"};
+    k.line[k.nline++] = l1;
+    if (can_rename) snprintf(l2, sizeof(l2), "Rename %s", p->e[p->sel].name), k.line[k.nline++] = l2;
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_Y, "New folder", UI_G_Y, NULL, 0};
+    if (can_rename) k.btn[k.nbtn++] = (UiButton){HidNpadButton_X, "Rename", UI_G_X, NULL, 0};
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_B, "Cancel", UI_G_B, NULL, 0};
+    const u64 b = ask(pad, &k);
+    if (b & HidNpadButton_Y) do_mkdir(pad);
+    else if (can_rename && (b & HidNpadButton_X)) do_rename(pad);
+    else note("new folder / rename: cancelled");
+}
+
+// 5.4.0: ZL while moving: put the picked items into the open folder (same drive), stop moving, or back.
+static void do_put_menu(PadState* pad) {
+    Pane* p = &g_pane[g_act];
+    if (!g_fb_ok) {
+        note("put here refused: no picture (framebuffer rc=0x%08x): the card could not be seen", g_fb_rc);
+        return;
+    }
+    const int here = path_root(p->path) == g_cut_root && pane_writable(p);
+    char what[NAME_LIMIT + 32], where[PATH_LIMIT + 64], l1[PATH_LIMIT + NAME_LIMIT + 160];
+    if (g_ncut == 1) snprintf(what, sizeof(what), "%s", path_base(g_cut[0]));
+    else snprintf(what, sizeof(what), "%d items", g_ncut);
+    place(where, sizeof(where), p->path);
+    if (here) snprintf(l1, sizeof(l1), "Into %s", where);
+    else snprintf(l1, sizeof(l1), "%s %s on %s. Open a folder there to put %s.", what, g_ncut == 1 ? "is" : "are",
+                  g_cut_root == ROOT_SD ? "the microSD" : "the USB drive", g_ncut == 1 ? "it" : "them");
+    char title[NAME_LIMIT + 48];
+    snprintf(title, sizeof(title), "Moving %s", what);
+    UiCard k = {.kind = UI_CARD_INFO, .title = title};
+    k.line[k.nline++] = l1;
+    if (here) k.btn[k.nbtn++] = (UiButton){HidNpadButton_ZL, "Put here", UI_G_ZL, NULL, 0};
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_Y, "Stop moving", UI_G_Y, NULL, 0};
+    k.btn[k.nbtn++] = (UiButton){HidNpadButton_B, "Back", UI_G_B, NULL, 0};
+    const u64 b = ask(pad, &k);
+    if (here && (b & HidNpadButton_ZL)) do_put(pad);
+    else if (b & HidNpadButton_Y) cut_clear("Stop moving"), say("Stopped moving; nothing moved");
 }
 
 static void open_entry(void) {
@@ -1055,10 +1327,7 @@ static void open_entry(void) {
         pane_reload(p, 0);
         return;
     }
-    if (!e->is_dir) {
-        e->marked = !e->marked;
-        return;
-    }
+    if (!e->is_dir) return;    // 5.4.0: A opens; ZR selects (files and folders)
     char np[PATH_LIMIT];
     if (path_join(np, sizeof(np), p->path, e->name)) {
         note("path too long");
@@ -1116,7 +1385,8 @@ static u64 touch_main(int* redraw) {
         Pane* p = &g_pane[pn];
         const int i = p->top + row;
         if (row < 0 || i >= p->n) return 0;
-        if (was && i == p->sel) return HidNpadButton_A;
+        // a tap on the highlighted row: opens a folder (A), selects or unselects a file (ZR: 5.4.0, A only opens)
+        if (was && i == p->sel) return p->e[i].is_dir || p->vlist ? HidNpadButton_A : HidNpadButton_ZR;
         p->sel = i;
         return 0;
     }
@@ -1188,6 +1458,7 @@ int main(void) {
     padInitializeDefault(&pad);
     open_log();
     g_srcbuf = calloc(COPY_MAX_SOURCES, PATH_LIMIT);
+    g_cut = calloc(COPY_MAX_SOURCES, PATH_LIMIT);
     log_line("==== usbtool " APP_VERSION " start");
     // libounce aborts the process when hid refuses the touch screen: the line before it says where a death came from
     log_line("touch: hidInitializeTouchScreen");
@@ -1222,10 +1493,10 @@ int main(void) {
     } else {
         note("USB: no drive. Plug one in now; it is picked up within a second.");
     }
-    if (!g_srcbuf) note("out of memory");
+    if (!g_srcbuf || !g_cut) note("out of memory");
     pane_init(&g_pane[0], 0);
     pane_init(&g_pane[1], 1);
-    if (!g_pane[0].e || !g_pane[1].e || !g_srcbuf) {
+    if (!g_pane[0].e || !g_pane[1].e || !g_srcbuf || !g_cut) {
         splash("Out of memory", "Press HOME to close USB Tool.", UI_CARD_ERROR);
         svcSleepThread(3000000000ULL);
         usb_exit_once();
@@ -1268,11 +1539,11 @@ int main(void) {
         else if (act & HidNpadButton_A) open_entry();
         else if (act & HidNpadButton_ZR) {
             Pane* p = &g_pane[g_act];
-            if (p->sel < p->n && !(p->usb && p->vlist)) p->e[p->sel].marked = !p->e[p->sel].marked, move(1);
+            if (p->sel < p->n && !(p->usb && p->vlist)) p->e[p->sel].marked = !p->e[p->sel].marked;    // 5.4.0: stays put
         } else if (act & HidNpadButton_B) go_back();
         else if (act & HidNpadButton_X) do_transfer(&pad, 0);
-        else if (act & HidNpadButton_ZL) do_transfer(&pad, 1);
-        else if (act & HidNpadButton_Y) do_mkdir(&pad);
+        else if (act & HidNpadButton_ZL) g_ncut ? do_put_menu(&pad) : do_transfer(&pad, 1);
+        else if (act & HidNpadButton_Y) do_name_menu(&pad);
         else if (act & HidNpadButton_Minus) do_delete(&pad);
         if (redraw) {
             draw();

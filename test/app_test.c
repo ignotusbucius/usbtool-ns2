@@ -655,6 +655,199 @@ static void test_refuse(void) {
            "FAT 4 GiB / no space: all refused, 0 WRITE(10); delete + mkdir refusals ok\n");
 }
 
+// ------------------------------------------------------------------ 5.4.0: named folders and rename
+// 1 when dir lists an entry spelled exactly `name` (FAT and exFAT keep the letter case they were given).
+static int usb_listed(int vol, const char* dir, const char* name) {
+    VfsDir* vd = calloc(1, vfs_dir_size());
+    int found = 0;
+    if (vfs_opendir(vd, vol, dir) == 0) {
+        char n[256];
+        struct stat st;
+        while (vfs_readdir(vd, n, sizeof(n), &st) == 0) found |= !strcmp(n, name);
+        vfs_closedir(vd);
+    }
+    free(vd);
+    return found;
+}
+
+// 5.4.0: move_within: items into another folder of the same volume by renaming. Everything is checked before anything
+// moves; never onto an existing entry, never into itself, never to the other drive.
+static void test_move_within(const Img* im) {
+    Drive d;
+    memset(&d, 0, sizeof(d));
+    CHECK(drive_up(&d, im, 1) == 0, "movein %s: drive up", im->name);
+    const int v = im->vol;
+    char root[16], made[PATH_LIMIT], err[1024], a[PATH_LIMIT], b[PATH_LIMIT], f[PATH_LIMIT], dl[PATH_LIMIT], sub[PATH_LIMIT];
+    int moved = -1;
+    snprintf(root, sizeof(root), "ums%d:/", v);
+    snprintf(dl, sizeof(dl), "ums%d:/RetroArch/downloads", v);
+    snprintf(f, sizeof(f), "ums%d:/RetroArch", v);
+    CHECK(make_folder_named(&g_fs, root, "RetroArch", made, sizeof(made), err, sizeof(err)) == 0 &&
+              make_folder_named(&g_fs, f, "downloads", made, sizeof(made), err, sizeof(err)) == 0 &&
+              make_folder_named(&g_fs, f, "roms", made, sizeof(made), err, sizeof(err)) == 0, "movein %s: folders: %s", im->name, err);
+    snprintf(a, sizeof(a), "ums%d:/RetroArch/a.bin", v);
+    snprintf(b, sizeof(b), "ums%d:/RetroArch/b.bin", v);
+    snprintf(sub, sizeof(sub), "ums%d:/RetroArch/roms/r.bin", v);
+    CHECK(vwrite_usb(a, "aaaaa", 5) == 0 && vwrite_usb(b, "bb", 2) == 0 && vwrite_usb(sub, "rrr", 3) == 0, "movein %s: files", im->name);
+    // two files and a folder (with its contents) into downloads
+    snprintf(f, sizeof(f), "ums%d:/RetroArch/roms", v);
+    const char* s3[] = {a, b, f};
+    CHECK(move_within(&g_fs, s3, 3, dl, &moved, err, sizeof(err)) == 0 && moved == 3 &&
+              usb_size(v, "/RetroArch/downloads/a.bin") == 5 && usb_size(v, "/RetroArch/downloads/b.bin") == 2 &&
+              usb_size(v, "/RetroArch/downloads/roms/r.bin") == 3 && !usb_exists(v, "/RetroArch/a.bin") &&
+              !usb_exists(v, "/RetroArch/roms"), "movein %s: 3 items into downloads: %s", im->name, err);
+    // refused, and nothing moves: the same folder, into itself, onto an existing entry (case ignored), two of one name
+    snprintf(a, sizeof(a), "ums%d:/RetroArch/downloads/a.bin", v);
+    const char* s1[] = {a};
+    CHECK(move_within(&g_fs, s1, 1, dl, &moved, err, sizeof(err)) == -EINVAL && moved == 0 && strstr(err, "same folder"),
+          "movein %s: same folder refused: %s", im->name, err);
+    snprintf(f, sizeof(f), "ums%d:/RetroArch/downloads/roms", v);
+    const char* sd2[] = {dl};
+    CHECK(move_within(&g_fs, sd2, 1, f, &moved, err, sizeof(err)) == -EINVAL && moved == 0 && strstr(err, "folder into itself") &&
+              usb_size(v, "/RetroArch/downloads/roms/r.bin") == 3, "movein %s: into itself refused: %s", im->name, err);
+    snprintf(b, sizeof(b), "ums%d:/RetroArch/downloads/roms/A.BIN", v);
+    CHECK(vwrite_usb(b, "x", 1) == 0, "movein %s: A.BIN", im->name);
+    snprintf(sub, sizeof(sub), "ums%d:/RetroArch/downloads/b.bin", v);
+    const char* s2[] = {sub, a};
+    CHECK(move_within(&g_fs, s2, 2, f, &moved, err, sizeof(err)) == -EEXIST && moved == 0 && strstr(err, "already exists as a file") &&
+              usb_size(v, "/RetroArch/downloads/b.bin") == 2 && usb_size(v, "/RetroArch/downloads/roms/A.BIN") == 1,
+          "movein %s: onto an existing name refused, nothing moved (b.bin was checked first): %s", im->name, err);
+    snprintf(f, sizeof(f), "ums%d:/RetroArch", v);
+    const char* sdup[] = {a, b};
+    CHECK(move_within(&g_fs, sdup, 2, f, &moved, err, sizeof(err)) == -EEXIST && moved == 0 && strstr(err, "another selected item") &&
+              usb_exists(v, "/RetroArch/downloads/a.bin"), "movein %s: two of one name refused: %s", im->name, err);
+    // the other drive, protected places, a .ucpart, a missing source, a file as the target
+    const char* sx[] = {a};
+    CHECK(move_within(&g_fs, sx, 1, "sdmc:/", &moved, err, sizeof(err)) == -EXDEV && moved == 0 && strstr(err, "on another drive"),
+          "movein %s: other drive refused: %s", im->name, err);
+    {    // an SD item: never into a protected folder, never onto a protected name (sdmc:/switch itself is an ordinary folder)
+        char hp[1200], hs[1200];
+        snprintf(hp, sizeof(hp), "%s/p.txt", g_mux.sd), wfile(hp, 4, 1);
+        snprintf(hs, sizeof(hs), "%s/switch", g_mux.sd);
+        const int made_sw = mkdir(hs, 0755) == 0;
+        snprintf(hs, sizeof(hs), "%s/usbtool.nro", g_mux.sd), wfile(hs, 4, 2);
+        const char* sp[] = {"sdmc:/p.txt"};
+        const char* sn[] = {"sdmc:/usbtool.nro"};
+        CHECK(move_within(&g_fs, sp, 1, "sdmc:/kaihen", &moved, err, sizeof(err)) == -EPERM &&
+                  move_within(&g_fs, sp, 1, "sdmc:/Nintendo", &moved, err, sizeof(err)) == -EPERM &&
+                  move_within(&g_fs, sn, 1, "sdmc:/switch", &moved, err, sizeof(err)) == -EPERM && moved == 0 &&
+                  access(hp, F_OK) == 0 && access(hs, F_OK) == 0, "movein %s: protected targets refused: %s", im->name, err);
+        unlink(hp), unlink(hs);
+        snprintf(hs, sizeof(hs), "%s/switch", g_mux.sd);
+        if (made_sw) rmdir(hs);
+    }
+    const char* sk[] = {"sdmc:/switch/usbtool.nro"};
+    CHECK(move_within(&g_fs, sk, 1, "sdmc:/", &moved, err, sizeof(err)) == -EPERM, "movein %s: protected source", im->name);
+    snprintf(b, sizeof(b), "ums%d:/RetroArch/c.bin.ucpart", v);
+    const char* su[] = {b};
+    CHECK(vwrite_usb(b, "x", 1) == 0 && move_within(&g_fs, su, 1, dl, &moved, err, sizeof(err)) == -EPERM && strstr(err, "half-finished"),
+          "movein %s: .ucpart refused: %s", im->name, err);
+    snprintf(b, sizeof(b), "ums%d:/RetroArch/gone.bin", v);
+    const char* sg[] = {b};
+    CHECK(move_within(&g_fs, sg, 1, dl, &moved, err, sizeof(err)) == -ENOENT && moved == 0, "movein %s: missing source: %s", im->name, err);
+    CHECK(move_within(&g_fs, sx, 1, sub, &moved, err, sizeof(err)) == -ENOTDIR, "movein %s: a file as target: %s", im->name, err);
+    // up to the drive root, and back
+    CHECK(move_within(&g_fs, sx, 1, root, &moved, err, sizeof(err)) == 0 && moved == 1 && usb_size(v, "/a.bin") == 5,
+          "movein %s: to the root: %s", im->name, err);
+    // the SD card side (the host directory)
+    char h[1200], h2[1200];
+    snprintf(h, sizeof(h), "%s/retroarch", g_mux.sd), mkdir(h, 0755);
+    snprintf(h, sizeof(h), "%s/retroarch/downloads", g_mux.sd), mkdir(h, 0755);
+    snprintf(h, sizeof(h), "%s/retroarch/core.zip", g_mux.sd), wfile(h, 7000, 9);
+    const char* ss[] = {"sdmc:/retroarch/core.zip"};
+    snprintf(h2, sizeof(h2), "%s/retroarch/downloads/core.zip", g_mux.sd);
+    struct stat st;
+    CHECK(move_within(&g_fs, ss, 1, "sdmc:/retroarch/downloads", &moved, err, sizeof(err)) == 0 && access(h, F_OK) != 0 &&
+              stat(h2, &st) == 0 && st.st_size == 7000, "movein %s: SD move: %s", im->name, err);
+    unlink(h2);
+    snprintf(h, sizeof(h), "%s/retroarch/downloads", g_mux.sd), rmdir(h);
+    snprintf(h, sizeof(h), "%s/retroarch", g_mux.sd), rmdir(h);
+    snprintf(a, sizeof(a), "ums%d:/a.bin", v);
+    snprintf(b, sizeof(b), "ums%d:/RetroArch", v);
+    const char* del[] = {a, b};
+    CHECK(delete_tree(&g_fs, del, 2, elog, NULL, err, sizeof(err)) == 0, "movein %s: clean up: %s", im->name, err);
+    drive_down(&d);
+    char fo[16384];
+    CHECK(drive_fsck(&d, im, fo, sizeof(fo)) == 0, "movein %s: fsck\n%s", im->name, fo);
+    unlink(d.img);
+    printf("movein %s: files and a folder moved within the drive; same folder, into itself, existing names, duplicates, "
+           "other drive, protected, .ucpart and missing refused with nothing moved; SD side; fsck clean\n", im->name);
+}
+
+static void test_names(const Img* im) {
+    Drive d;
+    memset(&d, 0, sizeof(d));
+    CHECK(drive_up(&d, im, 1) == 0, "names %s: drive up", im->name);
+    const int v = im->vol;
+    char root[16], made[PATH_LIMIT], out[PATH_LIMIT], err[1024], p[PATH_LIMIT], q[PATH_LIMIT], sug[64];
+    snprintf(root, sizeof(root), "ums%d:/", v);
+    // make_folder_named: a typed name; never over an existing entry (letter case ignored, as FAT does); FAT names only
+    snprintf(p, sizeof(p), "ums%d:/Photos", v);
+    CHECK(make_folder_named(&g_fs, root, "Photos", made, sizeof(made), err, sizeof(err)) == 0 && !strcmp(made, p) &&
+              usb_listed(v, root, "Photos"), "names %s: mkdir Photos: %s", im->name, err);
+    CHECK(make_folder_named(&g_fs, root, "Photos", made, sizeof(made), err, sizeof(err)) == -EEXIST &&
+              strstr(err, "already exists as a folder"), "names %s: mkdir Photos again: %s", im->name, err);
+    CHECK(make_folder_named(&g_fs, root, "PHOTOS", made, sizeof(made), err, sizeof(err)) == -EEXIST, "names %s: mkdir PHOTOS", im->name);
+    CHECK(make_folder_named(&g_fs, root, "a:b", made, sizeof(made), err, sizeof(err)) == -EINVAL &&
+              make_folder_named(&g_fs, root, "x.ucpart", made, sizeof(made), err, sizeof(err)) == -EINVAL &&
+              make_folder_named(&g_fs, root, "a/b", made, sizeof(made), err, sizeof(err)) == -EINVAL &&
+              make_folder_named(&g_fs, root, "end.", made, sizeof(made), err, sizeof(err)) == -EINVAL &&
+              make_folder_named(&g_fs, "sdmc:/kaihen", "x", made, sizeof(made), err, sizeof(err)) == -EPERM &&
+              make_folder_named(&g_fs, "sdmc:/", "Nintendo", made, sizeof(made), err, sizeof(err)) == -EPERM,
+          "names %s: bad names and protected places refused", im->name);
+    // folder_suggest: the first free "New folder" name
+    CHECK(folder_suggest(&g_fs, root, sug, sizeof(sug)) == 0 && !strcmp(sug, "New folder"), "names %s: suggest 1", im->name);
+    CHECK(make_folder(&g_fs, root, made, sizeof(made), err, sizeof(err)) == 0, "names %s: New folder", im->name);
+    CHECK(folder_suggest(&g_fs, root, sug, sizeof(sug)) == 0 && !strcmp(sug, "New folder (2)"), "names %s: suggest 2: %s", im->name, sug);
+    // rename_entry: a file, a letter-case change, a folder with its contents
+    snprintf(p, sizeof(p), "ums%d:/Photos/a.bin", v);
+    CHECK(vwrite_usb(p, "hello", 5) == 0, "names %s: a.bin", im->name);
+    snprintf(q, sizeof(q), "ums%d:/Photos/b.bin", v);
+    CHECK(rename_entry(&g_fs, p, "b.bin", out, sizeof(out), err, sizeof(err)) == 0 && !strcmp(out, q) &&
+              usb_exists(v, "/Photos/b.bin") && !usb_exists(v, "/Photos/a.bin"), "names %s: a.bin -> b.bin: %s", im->name, err);
+    snprintf(p, sizeof(p), "ums%d:/Photos", v);
+    CHECK(rename_entry(&g_fs, q, "B.BIN", out, sizeof(out), err, sizeof(err)) == 0 && usb_listed(v, p, "B.BIN") &&
+              !usb_listed(v, p, "b.bin"), "names %s: b.bin -> B.BIN (case only): %s", im->name, err);
+    snprintf(q, sizeof(q), "ums%d:/Pictures", v);
+    CHECK(rename_entry(&g_fs, p, "Pictures", out, sizeof(out), err, sizeof(err)) == 0 && !strcmp(out, q) &&
+              usb_size(v, "/Pictures/B.BIN") == 5 && !usb_exists(v, "/Photos"), "names %s: Photos -> Pictures: %s", im->name, err);
+    CHECK(rename_entry(&g_fs, q, "Pictures", out, sizeof(out), err, sizeof(err)) == 0 && !strcmp(out, q), "names %s: same name", im->name);
+    // never over an existing entry, never a bad name, never a .ucpart, never a protected path
+    snprintf(p, sizeof(p), "ums%d:/New folder", v);
+    CHECK(rename_entry(&g_fs, q, "new FOLDER", out, sizeof(out), err, sizeof(err)) == -EEXIST && strstr(err, "already exists as a folder") &&
+              usb_exists(v, "/Pictures/B.BIN"), "names %s: onto New folder refused: %s", im->name, err);
+    CHECK(rename_entry(&g_fs, q, "a?b", out, sizeof(out), err, sizeof(err)) == -EINVAL &&
+              rename_entry(&g_fs, q, "x/y", out, sizeof(out), err, sizeof(err)) == -EINVAL &&
+              rename_entry(&g_fs, q, "Pictures.ucpart", out, sizeof(out), err, sizeof(err)) == -EINVAL &&
+              rename_entry(&g_fs, q, "..", out, sizeof(out), err, sizeof(err)) == -EINVAL, "names %s: bad names refused", im->name);
+    snprintf(p, sizeof(p), "ums%d:/Pictures/c.bin.ucpart", v);
+    CHECK(vwrite_usb(p, "x", 1) == 0 && rename_entry(&g_fs, p, "c.bin", out, sizeof(out), err, sizeof(err)) == -EPERM &&
+              strstr(err, "half-finished copy") && !usb_exists(v, "/Pictures/c.bin"), "names %s: a .ucpart is not renamed: %s", im->name, err);
+    CHECK(rename_entry(&g_fs, "sdmc:/kaihen", "k", out, sizeof(out), err, sizeof(err)) == -EPERM &&
+              rename_entry(&g_fs, "sdmc:/switch", "s", out, sizeof(out), err, sizeof(err)) == -EPERM &&
+              rename_entry(&g_fs, "sdmc:/switch/usbtool.nro", "u.nro", out, sizeof(out), err, sizeof(err)) == -EPERM &&
+              rename_entry(&g_fs, root, "r", out, sizeof(out), err, sizeof(err)) == -EPERM, "names %s: protected and roots refused", im->name);
+    // the SD card side (the host directory)
+    char h[1200];
+    snprintf(h, sizeof(h), "%s/Doc.txt", g_mux.sd);
+    wfile(h, 10, 3);
+    CHECK(rename_entry(&g_fs, "sdmc:/Doc.txt", "Notes.txt", out, sizeof(out), err, sizeof(err)) == 0 && !strcmp(out, "sdmc:/Notes.txt") &&
+              access(h, F_OK) != 0, "names %s: SD rename: %s", im->name, err);
+    snprintf(h, sizeof(h), "%s/Notes.txt", g_mux.sd);
+    unlink(h);
+    const char* dl[] = {"ums0:/Pictures", "ums0:/New folder"};
+    char dl0[PATH_LIMIT], dl1[PATH_LIMIT];
+    snprintf(dl0, sizeof(dl0), "ums%d:/Pictures", v), snprintf(dl1, sizeof(dl1), "ums%d:/New folder", v);
+    dl[0] = dl0, dl[1] = dl1;
+    CHECK(delete_tree(&g_fs, dl, 2, elog, NULL, err, sizeof(err)) == 0, "names %s: clean up: %s", im->name, err);
+    drive_down(&d);
+    char fo[16384];
+    CHECK(drive_fsck(&d, im, fo, sizeof(fo)) == 0, "names %s: fsck\n%s", im->name, fo);
+    unlink(d.img);
+    printf("names %s: typed folder names, suggestions, file / case-only / folder renames; existing, bad, .ucpart and "
+           "protected names refused; fsck clean\n", im->name);
+}
+
 // ------------------------------------------------------------------ review b1 / b2 / c2
 static void test_review(void) {
     const Img im = {"fat32-mbr.img", 512, 0};
@@ -1544,6 +1737,9 @@ int main(int argc, char** argv) {
                                {"gpt4k.img", 4096, 1}, {"gpt-fat16-exfat.img", 512, 1}};
     for (size_t i = 0; i < sizeof(tree) / sizeof(tree[0]); i++) test_tree(&tree[i]);
     test_refuse();
+    static const Img nm[] = {{"fat32-mbr.img", 512, 0}, {"mbr-exfat.img", 512, 0}, {"gpt-fat16-exfat.img", 512, 1}};
+    for (size_t i = 0; i < sizeof(nm) / sizeof(nm[0]); i++) test_names(&nm[i]);
+    for (size_t i = 0; i < sizeof(nm) / sizeof(nm[0]); i++) test_move_within(&nm[i]);
     test_review();
     static const Img cut[] = {{"fat32-mbr.img", 512, 0}, {"mbr-exfat.img", 512, 0}, {"gpt4k-fat32.img", 4096, 0}};
     for (size_t i = 0; i < sizeof(cut) / sizeof(cut[0]); i++) test_cut(&cut[i]);
